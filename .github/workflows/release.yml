@@ -58,13 +58,6 @@ jobs:
             artifact: kip-macos-aarch64.tar.gz
             run_tests: true
 
-          - label: macOS Intel (x86_64)
-            os: macos-latest
-            platform: macos
-            target: x86_64-apple-darwin
-            artifact: kip-macos-x86_64.tar.gz
-            run_tests: false
-
           - label: Linux x86_64
             os: ubuntu-latest
             platform: linux
@@ -138,11 +131,11 @@ jobs:
           chmod +x "$stage/kip"
           if [[ "${{ matrix.platform }}" == "macos" ]]; then
             for lib in "$bin_dir"/*.dylib; do
-              cp -a "$lib" "$stage/"
+              cp -L "$lib" "$stage/"
             done
           else
             for lib in "$bin_dir"/*.so "$bin_dir"/*.so.*; do
-              cp -a "$lib" "$stage/"
+              cp -L "$lib" "$stage/"
             done
           fi
           tar -C "$stage" -czf "dist/${{ matrix.artifact }}" .
