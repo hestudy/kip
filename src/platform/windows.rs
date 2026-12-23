@@ -27,6 +27,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+    ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
@@ -797,7 +798,26 @@ const CMD_SCREENSHOT: usize = 1002;
 const CMD_CLIPBOARD: usize = 1003;
 const CMD_SILENT_OCR: usize = 1004;
 const CMD_SETTINGS: usize = 1005;
-const CMD_QUIT: usize = 1006;
+const CMD_CHECK_UPDATE: usize = 1006;
+const CMD_QUIT: usize = 1007;
+
+pub fn open_url(url: &str) -> Result<()> {
+    let url_w = to_wide_null(url);
+    let ret = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(url_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOW,
+        )
+    };
+    if (ret.0 as isize) <= 32 {
+        anyhow::bail!("无法打开默认浏览器 (ShellExecuteW={})", ret.0 as isize);
+    }
+    Ok(())
+}
 
 struct TraySharedState {
     tx: Sender<TrayEvent>,
@@ -961,6 +981,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TraySharedState) {
     let m_clip = fmt_item("剪贴板快捷翻译", HotkeyAction::ClipboardTranslate);
     let m_silent = fmt_item("静默截图 OCR 并复制", HotkeyAction::SilentOcrCopy);
     let m_settings = to_wide_null("偏好设置…\tCtrl+,");
+    let m_update = to_wide_null("检查更新…");
     let m_quit = to_wide_null("退出 Kip");
 
     unsafe {
@@ -971,6 +992,12 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TraySharedState) {
         let _ = AppendMenuW(hmenu, MF_STRING, CMD_SILENT_OCR, PCWSTR(m_silent.as_ptr()));
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(hmenu, MF_STRING, CMD_SETTINGS, PCWSTR(m_settings.as_ptr()));
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING,
+            CMD_CHECK_UPDATE,
+            PCWSTR(m_update.as_ptr()),
+        );
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(hmenu, MF_STRING, CMD_QUIT, PCWSTR(m_quit.as_ptr()));
 
@@ -996,6 +1023,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TraySharedState) {
             CMD_CLIPBOARD => Some(TrayEvent::ClipboardTranslate),
             CMD_SILENT_OCR => Some(TrayEvent::SilentOcrCopy),
             CMD_SETTINGS => Some(TrayEvent::OpenSettings),
+            CMD_CHECK_UPDATE => Some(TrayEvent::CheckForUpdates),
             CMD_QUIT => Some(TrayEvent::Quit),
             _ => None,
         };

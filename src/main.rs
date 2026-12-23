@@ -8,6 +8,7 @@ mod platform;
 mod theme;
 mod translator;
 mod ui;
+mod updater;
 
 use std::time::{Duration, Instant};
 
@@ -26,6 +27,7 @@ use ui::capture_overlay::bind_capture_keys;
 use ui::main_window::{KipMainWindow, bind_main_keys};
 use ui::settings_window::SettingsWindow;
 use ui::text_input::bind_input_keys;
+use updater::UpdateManager;
 
 fn main() {
     let process_start = Instant::now();
@@ -59,6 +61,7 @@ fn main() {
     let hotkey_rx = hotkey_manager.receiver();
     let ocr_manager = OcrManager::new();
     let ocr_manager_for_idle = ocr_manager.clone();
+    let update_manager = UpdateManager::new();
 
     let (tray_tx, tray_rx) = async_channel::unbounded();
     let tray = SystemTrayRuntime::spawn(tray_tx, initial_config.hotkeys.clone());
@@ -96,7 +99,9 @@ fn main() {
                         initial_config,
                         hotkey_manager,
                         ocr_manager,
+                        update_manager,
                         tray_for_window,
+                        !headless_smoke,
                         window,
                         cx,
                     )
@@ -191,6 +196,7 @@ fn run_acceptance_scene(
 ) {
     let mut cfg = KipConfig::default();
     let ocr_manager = OcrManager::new();
+    let update_manager = UpdateManager::new();
     let hotkey_manager = GlobalHotkeyManager::start(&cfg.hotkeys);
     let (tray_tx, _tray_rx) = async_channel::unbounded();
     let tray = SystemTrayRuntime::spawn(tray_tx, cfg.hotkeys.clone());
@@ -223,7 +229,10 @@ fn run_acceptance_scene(
                             tab,
                             hotkey_manager,
                             ocr_manager,
+                            update_manager,
+                            false,
                             Box::new(|_, _| {}),
+                            Box::new(|_| {}),
                             window,
                             cx,
                         )
@@ -287,6 +296,7 @@ fn run_acceptance_scene(
                             cfg,
                             hotkey_manager,
                             ocr_manager,
+                            update_manager,
                             tray_for_win,
                             text,
                             fixtures,

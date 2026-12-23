@@ -234,6 +234,30 @@ impl GlobalHotkeyRuntime {
     }
 }
 
+/// Open an external http/https URL in the user's default browser.
+pub fn open_url(url: &str) -> Result<()> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        anyhow::bail!("仅支持打开 http/https 链接");
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::open_url(trimmed)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(trimmed).spawn()?;
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(trimmed)
+            .spawn()?;
+        Ok(())
+    }
+}
+
 /// Events triggered from the OS system tray / status bar icon.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayEvent {
@@ -242,6 +266,7 @@ pub enum TrayEvent {
     ClipboardTranslate,
     SilentOcrCopy,
     OpenSettings,
+    CheckForUpdates,
     Quit,
 }
 

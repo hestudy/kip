@@ -647,6 +647,41 @@ impl Default for OcrConfig {
     }
 }
 
+pub const DEFAULT_UPDATE_REPO: &str = "hestudy/kip";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateConfig {
+    pub auto_check: bool,
+    pub include_prerelease: bool,
+    pub repo: String,
+    pub skipped_version: Option<String>,
+    pub last_checked_epoch: u64,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self {
+            auto_check: true,
+            include_prerelease: false,
+            repo: DEFAULT_UPDATE_REPO.into(),
+            skipped_version: None,
+            last_checked_epoch: 0,
+        }
+    }
+}
+
+impl UpdateConfig {
+    pub fn effective_repo(&self) -> &str {
+        let trimmed = self.repo.trim().trim_matches('/');
+        if trimmed.contains('/') {
+            trimmed
+        } else {
+            DEFAULT_UPDATE_REPO
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct KipConfig {
@@ -658,6 +693,7 @@ pub struct KipConfig {
     pub ocr: OcrConfig,
     pub translation: TranslationConfig,
     pub hotkeys: HotkeyConfig,
+    pub update: UpdateConfig,
 }
 
 impl Default for KipConfig {
@@ -671,6 +707,7 @@ impl Default for KipConfig {
             ocr: OcrConfig::default(),
             translation: TranslationConfig::default(),
             hotkeys: HotkeyConfig::default(),
+            update: UpdateConfig::default(),
         }
     }
 }
@@ -690,6 +727,10 @@ impl KipConfig {
 
     pub fn models_dir() -> PathBuf {
         Self::data_dir().join("models")
+    }
+
+    pub fn updates_dir() -> PathBuf {
+        Self::data_dir().join("updates")
     }
 
     pub fn data_dir() -> PathBuf {
@@ -831,5 +872,21 @@ mod tests {
             &s.kind,
             ServiceKind::DeepL { api_key, use_free_api: true } if api_key == "deepl-key:fx"
         )));
+        // Missing `update` section defaults cleanly for legacy configs.
+        assert!(cfg.update.auto_check);
+        assert!(!cfg.update.include_prerelease);
+        assert_eq!(cfg.update.effective_repo(), DEFAULT_UPDATE_REPO);
+    }
+
+    #[test]
+    fn update_config_effective_repo_sanitizes_invalid_values() {
+        let mut u = UpdateConfig {
+            repo: "  /custom/kip/ ".into(),
+            ..Default::default()
+        };
+        assert_eq!(u.effective_repo(), "custom/kip");
+
+        u.repo = "invalid_without_slash".into();
+        assert_eq!(u.effective_repo(), DEFAULT_UPDATE_REPO);
     }
 }

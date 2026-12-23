@@ -4,8 +4,9 @@ use std::time::{Duration, Instant};
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, Entity, FocusHandle, Focusable, FontWeight,
     Hsla, KeyBinding, MouseButton, ObjectFit, RenderImage, SharedString, Task, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowHandle, WindowKind,
-    WindowOptions, actions, div, img, point, prelude::*, px, rgba, size, transparent_black,
+    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowDecorations, WindowHandle,
+    WindowKind, WindowOptions, actions, div, img, point, prelude::*, px, rgba, size,
+    transparent_black,
 };
 
 use crate::config::{HotkeyAction, KipConfig};
@@ -17,8 +18,9 @@ use crate::translator::{
     self, EngineResult, Language, ServiceOutput, build_initial_cards, contains_cjk,
 };
 use crate::ui::capture_overlay::{CaptureOverlay, CapturePayload};
-use crate::ui::settings_window::SettingsWindow;
+use crate::ui::settings_window::{SettingsTab, SettingsWindow};
 use crate::ui::text_input::{KipTextInput, TextInputEvent};
+use crate::updater::{self, UpdateManager, UpdateState, format_bytes};
 
 actions!(
     kip_main,
@@ -58,6 +60,8 @@ pub struct KipMainWindow {
     config: KipConfig,
     hotkeys: GlobalHotkeyManager,
     ocr_manager: OcrManager,
+    updater: UpdateManager,
+    update_state: UpdateState,
     tray: SystemTrayRuntime,
     pinned: bool,
     main_hwnd: isize,
@@ -77,12 +81,15 @@ pub struct KipMainWindow {
 }
 
 impl KipMainWindow {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         startup_elapsed: Duration,
         config: KipConfig,
         hotkeys: GlobalHotkeyManager,
         ocr_manager: OcrManager,
+        updater: UpdateManager,
         tray: SystemTrayRuntime,
+        enable_background_update: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -91,7 +98,9 @@ impl KipMainWindow {
             config,
             hotkeys,
             ocr_manager,
+            updater,
             tray,
+            enable_background_update,
             None,
             window,
             cx,
@@ -104,6 +113,7 @@ impl KipMainWindow {
         config: KipConfig,
         hotkeys: GlobalHotkeyManager,
         ocr_manager: OcrManager,
+        updater: UpdateManager,
         tray: SystemTrayRuntime,
         initial_text: String,
         fixture_results: Vec<EngineResult>,
@@ -115,7 +125,9 @@ impl KipMainWindow {
             config,
             hotkeys,
             ocr_manager,
+            updater,
             tray,
+            false,
             Some((initial_text, fixture_results)),
             window,
             cx,
@@ -128,7 +140,9 @@ impl KipMainWindow {
         config: KipConfig,
         hotkeys: GlobalHotkeyManager,
         ocr_manager: OcrManager,
+        updater: UpdateManager,
         tray: SystemTrayRuntime,
+        enable_background_update: bool,
         acceptance_fixture: Option<(String, Vec<EngineResult>)>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -169,11 +183,57 @@ impl KipMainWindow {
             None => (vec![], true),
         };
 
+        let initial_update_state = updater.state();
+        let update_rx = updater.subscribe();
+        cx.spawn(async move |this, cx| {
+            while let Ok(next_state) = update_rx.recv().await {
+                let alive = this
+                    .update(cx, |view, cx| {
+                        view.update_state = next_state;
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        if enable_background_update {
+            let updater_bg = updater.clone();
+            let auto_check = config.update.auto_check;
+            let update_cfg = config.update.clone();
+
+            cx.spawn(async move |this, cx| {
+                // Clean up leftover backups/staging files from any previous in-app update.
+                let just_updated = cx
+                    .background_executor()
+                    .spawn(async { updater::cleanup_previous_update_artifacts() })
+                    .await;
+                if let Some(ver) = just_updated {
+                    let _ = this.update(cx, |view, cx| {
+                        view.toast_message = Some(format!("Kip 已成功更新至 v{ver}"));
+                        cx.notify();
+                    });
+                }
+
+                // Delay silent update check so app startup & first paint stay instantaneous.
+                if auto_check {
+                    cx.background_executor().timer(Duration::from_secs(4)).await;
+                    updater_bg.start_check(update_cfg, true);
+                }
+            })
+            .detach();
+        }
+
         let mut this = Self {
             focus_handle,
             config,
             hotkeys,
             ocr_manager,
+            updater,
+            update_state: initial_update_state,
             tray,
             pinned: false,
             main_hwnd: 0,
@@ -253,6 +313,9 @@ impl KipMainWindow {
             TrayEvent::OpenSettings => {
                 self.open_settings(&OpenSettings, window, cx);
             }
+            TrayEvent::CheckForUpdates => {
+                self.open_settings_at(SettingsTab::General, true, window, cx);
+            }
             TrayEvent::Quit => {
                 self.quit_app(&QuitApp, window, cx);
             }
@@ -303,11 +366,22 @@ impl KipMainWindow {
         }
     }
 
-    fn open_settings(&mut self, _: &OpenSettings, _window: &mut Window, cx: &mut Context<Self>) {
+    fn open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_at(SettingsTab::Translation, false, window, cx);
+    }
+
+    fn open_settings_at(
+        &mut self,
+        tab: SettingsTab,
+        check_updates_now: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // Focus existing settings window if still open.
         if let Some(existing) = self.settings_window {
             let alive = existing
-                .update(cx, |_, win, _| {
+                .update(cx, |view, win, cx| {
+                    view.focus_tab(tab, check_updates_now, cx);
                     win.activate_window();
                 })
                 .is_ok();
@@ -321,6 +395,8 @@ impl KipMainWindow {
         let initial_cfg = self.config.clone();
         let hotkeys = self.hotkeys.clone();
         let ocr_manager = self.ocr_manager.clone();
+        let updater = self.updater.clone();
+        let tray_for_quit = self.tray.clone();
         let main_entity = cx.entity();
 
         let opening = cx.open_window(
@@ -338,14 +414,21 @@ impl KipMainWindow {
             },
             move |win, cx| {
                 cx.new(|cx| {
-                    SettingsWindow::new(
+                    SettingsWindow::new_with_tab(
                         initial_cfg,
+                        tab,
                         hotkeys,
                         ocr_manager,
+                        updater,
+                        check_updates_now,
                         Box::new(move |updated_cfg, cx| {
                             main_entity.update(cx, |main, cx| {
                                 main.apply_updated_config(updated_cfg, cx);
                             });
+                        }),
+                        Box::new(move |cx| {
+                            tray_for_quit.shutdown();
+                            cx.quit();
                         }),
                         win,
                         cx,
@@ -826,19 +909,26 @@ impl KipMainWindow {
             .flex()
             .items_center()
             .justify_between()
-            .on_mouse_down(MouseButton::Left, |_e, window, _| {
-                window.start_window_move();
-            })
-            // Brand section
+            .gap(px(8.0))
+            // Brand + spacer drag area (Win32 HTCAPTION via WindowControlArea::Drag + Linux/macOS fallback)
             .child(
                 div()
+                    .id("kip-titlebar-drag")
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
                     .flex()
                     .items_center()
                     .gap(px(8.0))
+                    .window_control_area(WindowControlArea::Drag)
+                    .on_mouse_down(MouseButton::Left, |_e, window, _| {
+                        window.start_window_move();
+                    })
                     .child(
                         div()
                             .w(px(23.0))
                             .h(px(23.0))
+                            .flex_none()
                             .rounded(px(7.0))
                             .bg(p.accent)
                             .flex()
@@ -857,9 +947,10 @@ impl KipMainWindow {
                             .child("Kip"),
                     ),
             )
-            // Right controls
+            // Right controls (outside drag area so clicks & hover always stay responsive)
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap(px(5.0))
@@ -1541,6 +1632,300 @@ impl KipMainWindow {
         card
     }
 
+    fn render_update_banner(
+        &self,
+        p: &KipPalette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let skipped = self.config.update.skipped_version.as_deref();
+        if !self.update_state.has_actionable_update(skipped) {
+            return None;
+        }
+
+        match &self.update_state {
+            UpdateState::Available(release) => {
+                let rel_dl = release.clone();
+                let ver_skip = release.version.clone();
+                let has_asset = release.asset.is_some();
+                let release_url = release.html_url.clone();
+
+                Some(
+                    div()
+                        .w_full()
+                        .flex_none()
+                        .px(px(10.0))
+                        .py(px(7.5))
+                        .rounded(px(10.0))
+                        .bg(p.accent_soft)
+                        .border_1()
+                        .border_color(p.accent_border)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .w(px(6.5))
+                                        .h(px(6.5))
+                                        .flex_none()
+                                        .rounded(px(999.0))
+                                        .bg(p.accent),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text_primary)
+                                        .child(format!("发现新版本 v{}", release.version)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(
+                                    div()
+                                        .id("banner-update-now")
+                                        .flex_none()
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded(px(6.0))
+                                        .bg(p.accent)
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgba(0xffffffff))
+                                        .cursor(CursorStyle::PointingHand)
+                                        .hover(|s| s.opacity(0.9))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if has_asset {
+                                                this.updater.start_download(rel_dl.clone());
+                                                this.update_state = this.updater.state();
+                                                cx.notify();
+                                            } else if !release_url.is_empty() {
+                                                let _ = platform::open_url(&release_url);
+                                            }
+                                        }))
+                                        .child(if has_asset {
+                                            "立即更新"
+                                        } else {
+                                            "去下载"
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id("banner-update-details")
+                                        .flex_none()
+                                        .px(px(7.0))
+                                        .py(px(3.0))
+                                        .rounded(px(6.0))
+                                        .bg(p.surface_bg)
+                                        .text_size(px(11.0))
+                                        .text_color(p.text_secondary)
+                                        .cursor(CursorStyle::PointingHand)
+                                        .hover(|s| s.text_color(p.text_primary))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_settings_at(
+                                                SettingsTab::General,
+                                                false,
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child("详情"),
+                                )
+                                .child(
+                                    div()
+                                        .id("banner-update-skip")
+                                        .flex_none()
+                                        .px(px(5.5))
+                                        .py(px(3.0))
+                                        .rounded(px(6.0))
+                                        .text_size(px(11.0))
+                                        .text_color(p.text_muted)
+                                        .cursor(CursorStyle::PointingHand)
+                                        .hover(|s| s.bg(p.surface_hover).text_color(p.text_primary))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.config.update.skipped_version =
+                                                Some(ver_skip.clone());
+                                            let _ = this.config.save();
+                                            cx.notify();
+                                        }))
+                                        .child("×"),
+                                ),
+                        )
+                        .into_any_element(),
+                )
+            }
+            UpdateState::Downloading { release, progress } => {
+                let pct = (progress.fraction() * 100.0).round() as u32;
+                let bar_w = progress.fraction().clamp(0.03, 1.0);
+                let speed = if progress.speed_bps > 0 {
+                    format!(" ({}/s)", format_bytes(progress.speed_bps))
+                } else {
+                    String::new()
+                };
+                Some(
+                    div()
+                        .w_full()
+                        .flex_none()
+                        .px(px(10.0))
+                        .py(px(7.5))
+                        .rounded(px(10.0))
+                        .bg(p.surface_bg)
+                        .border_1()
+                        .border_color(p.accent_border)
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(11.0))
+                                        .text_color(p.text_primary)
+                                        .child(format!(
+                                            "正在下载 v{} · {pct}%{speed}",
+                                            release.version
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .id("banner-update-cancel")
+                                        .flex_none()
+                                        .px(px(6.5))
+                                        .py(px(2.0))
+                                        .rounded(px(5.0))
+                                        .bg(p.pill_bg)
+                                        .text_size(px(10.5))
+                                        .text_color(p.text_muted)
+                                        .cursor(CursorStyle::PointingHand)
+                                        .hover(|s| s.text_color(rgba(0xf87171ff)))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.updater.cancel_download();
+                                            cx.notify();
+                                        }))
+                                        .child("取消"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(4.5))
+                                .rounded(px(999.0))
+                                .bg(p.pill_bg)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(gpui::relative(bar_w))
+                                        .rounded(px(999.0))
+                                        .bg(p.accent),
+                                ),
+                        )
+                        .into_any_element(),
+                )
+            }
+            UpdateState::Preparing {
+                release,
+                stage_label,
+            } => Some(
+                div()
+                    .w_full()
+                    .flex_none()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(10.0))
+                    .bg(p.accent_soft)
+                    .border_1()
+                    .border_color(p.accent_border)
+                    .text_size(px(11.5))
+                    .text_color(p.accent)
+                    .child(format!("v{} · {stage_label}", release.version))
+                    .into_any_element(),
+            ),
+            UpdateState::ReadyToInstall(prepared) => Some(
+                div()
+                    .w_full()
+                    .flex_none()
+                    .px(px(10.0))
+                    .py(px(7.5))
+                    .rounded(px(10.0))
+                    .bg(p.success_soft)
+                    .border_1()
+                    .border_color(p.success)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.success)
+                            .child(format!("v{} 已就绪，可一键更新", prepared.release.version)),
+                    )
+                    .child(
+                        div()
+                            .id("banner-update-restart")
+                            .flex_none()
+                            .px(px(9.0))
+                            .py(px(3.5))
+                            .rounded(px(6.0))
+                            .bg(p.success)
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgba(0xffffffff))
+                            .cursor(CursorStyle::PointingHand)
+                            .hover(|s| s.opacity(0.9))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this.updater.apply_ready_update().is_ok() {
+                                    this.quit_app(&QuitApp, window, cx);
+                                } else {
+                                    this.update_state = this.updater.state();
+                                    cx.notify();
+                                }
+                            }))
+                            .child("重启并更新"),
+                    )
+                    .into_any_element(),
+            ),
+            UpdateState::Installing { version } => Some(
+                div()
+                    .w_full()
+                    .flex_none()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(10.0))
+                    .bg(p.success_soft)
+                    .text_size(px(11.5))
+                    .text_color(p.success)
+                    .child(format!("正在安装 v{version} 并自动重启 Kip…"))
+                    .into_any_element(),
+            ),
+            _ => None,
+        }
+    }
+
     fn render_footer(&self, p: &KipPalette) -> impl IntoElement + use<> {
         let toggle_key = self
             .config
@@ -1556,6 +1941,7 @@ impl KipMainWindow {
             .unwrap_or_else(|| "未设".into());
 
         div()
+            .id("kip-footer-drag")
             .h(px(30.0))
             .w_full()
             .px(px(14.0))
@@ -1567,6 +1953,10 @@ impl KipMainWindow {
             .justify_between()
             .text_size(px(10.5))
             .text_color(p.text_muted)
+            .window_control_area(WindowControlArea::Drag)
+            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                window.start_window_move();
+            })
             .child(
                 div()
                     .flex()
@@ -1594,6 +1984,7 @@ impl Render for KipMainWindow {
         let p = KipPalette::for_mode(self.config.theme_mode());
 
         let header = self.render_header(&p, cx);
+        let update_banner = self.render_update_banner(&p, cx);
         let source_card = self.render_source_card(&p, cx);
         let lang_bar = self.render_language_bar(&p, cx);
         let footer = self.render_footer(&p);
@@ -1636,6 +2027,7 @@ impl Render for KipMainWindow {
                             .flex()
                             .flex_col()
                             .gap(px(10.0))
+                            .when_some(update_banner, |el, banner| el.child(banner))
                             .child(source_card)
                             .child(lang_bar)
                             .children(engine_cards),
