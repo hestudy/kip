@@ -1,24 +1,31 @@
 use std::fs;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::theme::ThemeMode;
 
+static CONFIG_IO_LOCK: Mutex<()> = Mutex::new(());
+static HISTORY_IO_LOCK: Mutex<()> = Mutex::new(());
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum HotkeyAction {
     ScreenshotOcr,
     ToggleWindow,
+    SelectionTranslate,
     ClipboardTranslate,
     SilentOcrCopy,
     TogglePin,
 }
 
 impl HotkeyAction {
-    pub const ALL: [HotkeyAction; 5] = [
+    pub const ALL: [HotkeyAction; 6] = [
         HotkeyAction::ScreenshotOcr,
         HotkeyAction::ToggleWindow,
+        HotkeyAction::SelectionTranslate,
         HotkeyAction::ClipboardTranslate,
         HotkeyAction::SilentOcrCopy,
         HotkeyAction::TogglePin,
@@ -31,6 +38,7 @@ impl HotkeyAction {
             HotkeyAction::ClipboardTranslate => 103,
             HotkeyAction::SilentOcrCopy => 104,
             HotkeyAction::TogglePin => 105,
+            HotkeyAction::SelectionTranslate => 106,
         }
     }
 
@@ -41,6 +49,7 @@ impl HotkeyAction {
             103 => Some(HotkeyAction::ClipboardTranslate),
             104 => Some(HotkeyAction::SilentOcrCopy),
             105 => Some(HotkeyAction::TogglePin),
+            106 => Some(HotkeyAction::SelectionTranslate),
             _ => None,
         }
     }
@@ -49,6 +58,7 @@ impl HotkeyAction {
         match self {
             HotkeyAction::ScreenshotOcr => "截图识别并翻译",
             HotkeyAction::ToggleWindow => "呼出 / 隐藏主窗",
+            HotkeyAction::SelectionTranslate => "划词翻译（选中即译）",
             HotkeyAction::ClipboardTranslate => "剪贴板快捷翻译",
             HotkeyAction::SilentOcrCopy => "静默截图 OCR 并复制",
             HotkeyAction::TogglePin => "切换窗口置顶",
@@ -59,8 +69,11 @@ impl HotkeyAction {
         match self {
             HotkeyAction::ScreenshotOcr => "全局隐藏主窗并进入全屏截图框选，识别后自动翻译",
             HotkeyAction::ToggleWindow => "随时唤起或收起 Kip 悬浮窗",
+            HotkeyAction::SelectionTranslate => {
+                "在任意软件选中文字后按下，自动抓取内容并弹出翻译（尽量还原原剪贴板）"
+            }
             HotkeyAction::ClipboardTranslate => "读取当前剪贴板内容并立即翻译",
-            HotkeyAction::SilentOcrCopy => "框选识别文字后直接写入剪贴板，不打断当前工作",
+            HotkeyAction::SilentOcrCopy => "框选识别文字后直接写入剪贴板并气泡通知，不打断工作",
             HotkeyAction::TogglePin => "切换 Kip 主窗是否始终置顶显示",
         }
     }
@@ -69,6 +82,7 @@ impl HotkeyAction {
         match self {
             HotkeyAction::ScreenshotOcr => HotkeyBinding::new(false, true, false, false, "S"),
             HotkeyAction::ToggleWindow => HotkeyBinding::new(false, true, false, false, "K"),
+            HotkeyAction::SelectionTranslate => HotkeyBinding::new(false, true, false, false, "Q"),
             HotkeyAction::ClipboardTranslate => HotkeyBinding::new(false, true, false, false, "D"),
             HotkeyAction::SilentOcrCopy => HotkeyBinding::new(false, true, true, false, "S"),
             HotkeyAction::TogglePin => HotkeyBinding::new(true, false, true, false, "P"),
@@ -177,9 +191,11 @@ pub fn normalize_key_name(raw: &str) -> String {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct HotkeyConfig {
     pub screenshot_ocr: Option<HotkeyBinding>,
     pub toggle_window: Option<HotkeyBinding>,
+    pub selection_translate: Option<HotkeyBinding>,
     pub clipboard_translate: Option<HotkeyBinding>,
     pub silent_ocr_copy: Option<HotkeyBinding>,
     pub toggle_pin: Option<HotkeyBinding>,
@@ -190,6 +206,7 @@ impl Default for HotkeyConfig {
         Self {
             screenshot_ocr: Some(HotkeyAction::ScreenshotOcr.default_binding()),
             toggle_window: Some(HotkeyAction::ToggleWindow.default_binding()),
+            selection_translate: Some(HotkeyAction::SelectionTranslate.default_binding()),
             clipboard_translate: Some(HotkeyAction::ClipboardTranslate.default_binding()),
             silent_ocr_copy: Some(HotkeyAction::SilentOcrCopy.default_binding()),
             toggle_pin: Some(HotkeyAction::TogglePin.default_binding()),
@@ -202,6 +219,7 @@ impl HotkeyConfig {
         match action {
             HotkeyAction::ScreenshotOcr => self.screenshot_ocr.as_ref(),
             HotkeyAction::ToggleWindow => self.toggle_window.as_ref(),
+            HotkeyAction::SelectionTranslate => self.selection_translate.as_ref(),
             HotkeyAction::ClipboardTranslate => self.clipboard_translate.as_ref(),
             HotkeyAction::SilentOcrCopy => self.silent_ocr_copy.as_ref(),
             HotkeyAction::TogglePin => self.toggle_pin.as_ref(),
@@ -212,6 +230,7 @@ impl HotkeyConfig {
         match action {
             HotkeyAction::ScreenshotOcr => self.screenshot_ocr = binding,
             HotkeyAction::ToggleWindow => self.toggle_window = binding,
+            HotkeyAction::SelectionTranslate => self.selection_translate = binding,
             HotkeyAction::ClipboardTranslate => self.clipboard_translate = binding,
             HotkeyAction::SilentOcrCopy => self.silent_ocr_copy = binding,
             HotkeyAction::TogglePin => self.toggle_pin = binding,
@@ -682,6 +701,20 @@ impl UpdateConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedWindowBounds {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    #[serde(default = "default_saved_scale")]
+    pub scale: f32,
+}
+
+fn default_saved_scale() -> f32 {
+    1.0
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct KipConfig {
@@ -690,6 +723,9 @@ pub struct KipConfig {
     pub auto_copy_ocr: bool,
     pub minimize_to_tray: bool,
     pub start_minimized: bool,
+    pub launch_at_login: bool,
+    pub smart_join_lines: bool,
+    pub window_bounds: Option<SavedWindowBounds>,
     pub ocr: OcrConfig,
     pub translation: TranslationConfig,
     pub hotkeys: HotkeyConfig,
@@ -704,12 +740,95 @@ impl Default for KipConfig {
             auto_copy_ocr: false,
             minimize_to_tray: true,
             start_minimized: false,
+            launch_at_login: false,
+            smart_join_lines: false,
+            window_bounds: None,
             ocr: OcrConfig::default(),
             translation: TranslationConfig::default(),
             hotkeys: HotkeyConfig::default(),
             update: UpdateConfig::default(),
         }
     }
+}
+
+/// Write `bytes` atomically via a sibling temp file + sync + replace so sudden termination
+/// or concurrent writes never leave a half-written corrupted JSON file.
+pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_name = format!(
+        ".{}.tmp.{}.{nanos}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("kip"),
+        std::process::id()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    {
+        let mut f = fs::File::create(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Err(err) = windows_replace_file(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Err(err) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn windows_replace_file(src: &Path, dst: &Path) -> anyhow::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+    use windows::core::PCWSTR;
+
+    let src_w: Vec<u16> = src
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst_w: Vec<u16> = dst
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
+    let mut last_err = None;
+    for attempt in 0..5 {
+        let res = unsafe { MoveFileExW(PCWSTR(src_w.as_ptr()), PCWSTR(dst_w.as_ptr()), flags) };
+        match res {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt < 4 {
+                    std::thread::sleep(std::time::Duration::from_millis(20 * (attempt + 1)));
+                }
+            }
+        }
+    }
+    anyhow::bail!(
+        "原子替换文件失败 ({} -> {}): {:?}",
+        src.display(),
+        dst.display(),
+        last_err
+    )
 }
 
 impl KipConfig {
@@ -723,6 +842,10 @@ impl KipConfig {
 
     pub fn config_path() -> PathBuf {
         Self::data_dir().join("config.json")
+    }
+
+    pub fn history_path() -> PathBuf {
+        Self::data_dir().join("history.json")
     }
 
     pub fn models_dir() -> PathBuf {
@@ -744,24 +867,164 @@ impl KipConfig {
     }
 
     pub fn load() -> Self {
-        let path = Self::config_path();
-        if let Ok(raw) = fs::read_to_string(&path)
-            && let Ok(mut parsed) = serde_json::from_str::<KipConfig>(&raw)
-        {
-            parsed.translation.migrate_if_needed();
-            return parsed;
+        Self::load_from_path(&Self::config_path()).0
+    }
+
+    /// Load configuration, automatically backing up corrupted JSON files instead of silently
+    /// overwriting user API keys on the next save.
+    pub fn load_with_recovery() -> (Self, Option<String>) {
+        Self::load_from_path(&Self::config_path())
+    }
+
+    pub fn load_from_path(path: &Path) -> (Self, Option<String>) {
+        let _guard = CONFIG_IO_LOCK.lock().ok();
+        Self::load_from_path_unlocked(path)
+    }
+
+    fn load_from_path_unlocked(path: &Path) -> (Self, Option<String>) {
+        let Ok(raw) = fs::read_to_string(path) else {
+            return (Self::default(), None);
+        };
+        if raw.trim().is_empty() {
+            return (Self::default(), None);
         }
-        Self::default()
+        match serde_json::from_str::<KipConfig>(&raw) {
+            Ok(mut parsed) => {
+                parsed.translation.migrate_if_needed();
+                (parsed, None)
+            }
+            Err(_) => {
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let backup = path.with_file_name(format!("config.json.corrupt.{ts}"));
+                // Move (rename) the corrupt file away so subsequent periodic loads do not
+                // keep creating duplicate backup files every 30 seconds.
+                if fs::rename(path, &backup).is_err() {
+                    let _ = fs::copy(path, &backup);
+                    let _ = fs::remove_file(path);
+                }
+                let msg = format!(
+                    "检测到本地配置文件损坏，已备份至 {} 并恢复默认设置",
+                    backup
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("config.json.corrupt")
+                );
+                (Self::default(), Some(msg))
+            }
+        }
     }
 
     pub fn save(&self) -> anyhow::Result<PathBuf> {
         let path = Self::config_path();
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let json = serde_json::to_string_pretty(self)?;
-        fs::write(&path, json)?;
+        self.save_to_path(&path)?;
         Ok(path)
+    }
+
+    pub fn save_to_path(&self, path: &Path) -> anyhow::Result<()> {
+        let _guard = CONFIG_IO_LOCK.lock().ok();
+        let json = serde_json::to_string_pretty(self)?;
+        write_file_atomic(path, json.as_bytes())
+    }
+
+    /// Perform a locked, atomic read-modify-write on `config.json` so background threads
+    /// never clobber concurrent user edits.
+    pub fn update_on_disk(mutator: impl FnOnce(&mut KipConfig)) -> anyhow::Result<KipConfig> {
+        let path = Self::config_path();
+        let _guard = CONFIG_IO_LOCK.lock().ok();
+        let (mut cfg, _) = Self::load_from_path_unlocked(&path);
+        mutator(&mut cfg);
+        let json = serde_json::to_string_pretty(&cfg)?;
+        write_file_atomic(&path, json.as_bytes())?;
+        Ok(cfg)
+    }
+}
+
+// ============================================================================
+// Persistent Translation History (atomic JSON, deduplicated, capped)
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryEntry {
+    pub source_text: String,
+    pub summary_translation: String,
+    pub target_lang_label: String,
+    pub timestamp: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TranslationHistory {
+    pub entries: Vec<HistoryEntry>,
+}
+
+impl TranslationHistory {
+    pub const MAX_ENTRIES: usize = 50;
+
+    pub fn load() -> Self {
+        Self::load_from_path(&KipConfig::history_path())
+    }
+
+    pub fn load_from_path(path: &Path) -> Self {
+        let _guard = HISTORY_IO_LOCK.lock().ok();
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Self>(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    /// Locked read-modify-write so concurrent translation engines never race to overwrite
+    /// `history.json` out of order.
+    pub fn record_and_save_on_disk(
+        source: &str,
+        summary: &str,
+        target_lang_label: &str,
+    ) -> anyhow::Result<()> {
+        let path = KipConfig::history_path();
+        let _guard = HISTORY_IO_LOCK.lock().ok();
+        let mut hist = fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Self>(&raw).ok())
+            .unwrap_or_default();
+        hist.record(source, summary, target_lang_label);
+        let json = serde_json::to_string_pretty(&hist)?;
+        write_file_atomic(&path, json.as_bytes())
+    }
+
+    pub fn clear_on_disk() -> anyhow::Result<()> {
+        let path = KipConfig::history_path();
+        let _guard = HISTORY_IO_LOCK.lock().ok();
+        let json = serde_json::to_string_pretty(&Self::default())?;
+        write_file_atomic(&path, json.as_bytes())
+    }
+
+    pub fn record(&mut self, source: &str, summary: &str, target_lang_label: &str) {
+        let src = source.trim();
+        if src.is_empty() {
+            return;
+        }
+        let sum = summary.trim();
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        self.entries.retain(|e| e.source_text != src);
+        self.entries.insert(
+            0,
+            HistoryEntry {
+                source_text: src.to_string(),
+                summary_translation: sum.chars().take(240).collect(),
+                target_lang_label: target_lang_label.to_string(),
+                timestamp,
+            },
+        );
+        self.entries.truncate(Self::MAX_ENTRIES);
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
     }
 }
 
@@ -888,5 +1151,62 @@ mod tests {
 
         u.repo = "invalid_without_slash".into();
         assert_eq!(u.effective_repo(), DEFAULT_UPDATE_REPO);
+    }
+
+    #[test]
+    fn atomic_config_save_and_corrupt_recovery_backup() {
+        let tmp = std::env::temp_dir().join(format!("kip-cfg-atomic-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let path = tmp.join("config.json");
+        let cfg = KipConfig {
+            dark_mode: false,
+            smart_join_lines: true,
+            ..Default::default()
+        };
+        cfg.save_to_path(&path).unwrap();
+
+        let (loaded, warn) = KipConfig::load_from_path(&path);
+        assert!(warn.is_none());
+        assert!(!loaded.dark_mode);
+        assert!(loaded.smart_join_lines);
+        assert!(loaded.hotkeys.selection_translate.is_some());
+
+        // Corrupt JSON should move to config.json.corrupt.* once (not duplicate on reload)
+        fs::write(&path, "{broken json").unwrap();
+        let (_recovered, warn) = KipConfig::load_from_path(&path);
+        assert!(warn.is_some());
+        assert!(!path.exists());
+        let (_second, warn2) = KipConfig::load_from_path(&path);
+        assert!(warn2.is_none());
+        let backup_count = fs::read_dir(&tmp)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("config.json.corrupt.")
+            })
+            .count();
+        assert_eq!(backup_count, 1);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn translation_history_deduplicates_and_caps_entries() {
+        let mut h = TranslationHistory::default();
+        for i in 0..60 {
+            h.record(&format!("word-{i}"), &format!("译文-{i}"), "简体中文");
+        }
+        assert_eq!(h.entries.len(), TranslationHistory::MAX_ENTRIES);
+        assert_eq!(h.entries[0].source_text, "word-59");
+
+        // Recording an existing entry moves it to front without duplicating
+        h.record("word-20", "更新译文-20", "简体中文");
+        assert_eq!(h.entries.len(), TranslationHistory::MAX_ENTRIES);
+        assert_eq!(h.entries[0].source_text, "word-20");
+        assert_eq!(h.entries[0].summary_translation, "更新译文-20");
     }
 }

@@ -23,6 +23,23 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Verify Cargo.toml version matches git tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tagVer = "${{ github.ref_name }}".TrimStart('v')
+          $cargoToml = Get-Content "Cargo.toml" -Raw
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "Could not read version from Cargo.toml"
+          }
+          $pkgVer = $Matches[1]
+          if ($pkgVer -ne $tagVer) {
+            throw "Cargo.toml version ($pkgVer) does not match tag (${{ github.ref_name }}). Update Cargo.toml before tagging to prevent infinite self-update loops."
+          }
+
+      - name: Run unit tests
+        run: cargo test
+
       - name: Build release binary
         run: cargo build --release
 

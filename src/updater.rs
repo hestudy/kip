@@ -17,6 +17,7 @@ use crate::translator;
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const JUST_UPDATED_MARKER: &str = "just-updated.txt";
+const UPDATE_ERROR_MARKER: &str = "update-error.txt";
 
 // ============================================================================
 // Lightweight SemVer parser & comparator (zero external dependencies)
@@ -711,7 +712,12 @@ pub fn check_for_updates(cfg: &UpdateConfig) -> Result<CheckOutcome> {
                     .into_body()
                     .read_json()
                     .context("解析 GitHub Releases 列表失败")?;
-                list.into_iter().find(|r| !r.draft)
+                // Pick the highest valid SemVer among non-draft releases (not merely newest date).
+                list.into_iter()
+                    .filter(|r| !r.draft)
+                    .filter_map(|r| SemVer::parse(&r.tag_name).map(|v| (v, r)))
+                    .max_by(|(va, _), (vb, _)| va.cmp(vb))
+                    .map(|(_, r)| r)
             }
             Err(ureq::Error::StatusCode(404)) => None,
             Err(ureq::Error::StatusCode(403)) => {
@@ -804,42 +810,51 @@ pub fn download_and_prepare_update(
     let mut file = fs::File::create(&part_path)
         .with_context(|| format!("创建临时下载文件失败: {}", part_path.display()))?;
 
-    let mut reader = resp.into_body().into_reader();
-    let mut buf = [0u8; 64 * 1024];
-    let mut written: u64 = 0;
     let started = Instant::now();
-    let mut last_report = Instant::now();
+    let stream_res: Result<u64> = (|| {
+        let mut reader = resp.into_body().into_reader();
+        let mut buf = [0u8; 64 * 1024];
+        let mut written: u64 = 0;
+        let mut last_report = Instant::now();
 
-    on_progress(UpdateDownloadProgress {
-        bytes_done: 0,
-        bytes_total: content_len,
-        speed_bps: 0,
-    });
+        on_progress(UpdateDownloadProgress {
+            bytes_done: 0,
+            bytes_total: content_len,
+            speed_bps: 0,
+        });
 
-    loop {
-        if cancel.load(AtomicOrdering::Relaxed) {
-            drop(file);
-            let _ = fs::remove_file(&part_path);
-            anyhow::bail!("已取消更新下载");
+        loop {
+            if cancel.load(AtomicOrdering::Relaxed) {
+                anyhow::bail!("已取消更新下载");
+            }
+            let n = reader.read(&mut buf).context("读取更新包数据流中断")?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n])?;
+            written += n as u64;
+            if last_report.elapsed() >= Duration::from_millis(100) {
+                last_report = Instant::now();
+                let secs = started.elapsed().as_secs_f64().max(0.05);
+                on_progress(UpdateDownloadProgress {
+                    bytes_done: written,
+                    bytes_total: content_len,
+                    speed_bps: (written as f64 / secs) as u64,
+                });
+            }
         }
-        let n = reader.read(&mut buf).context("读取更新包数据流中断")?;
-        if n == 0 {
-            break;
-        }
-        file.write_all(&buf[..n])?;
-        written += n as u64;
-        if last_report.elapsed() >= Duration::from_millis(100) {
-            last_report = Instant::now();
-            let secs = started.elapsed().as_secs_f64().max(0.05);
-            on_progress(UpdateDownloadProgress {
-                bytes_done: written,
-                bytes_total: content_len,
-                speed_bps: (written as f64 / secs) as u64,
-            });
-        }
-    }
-    file.flush()?;
+        file.flush()?;
+        Ok(written)
+    })();
     drop(file);
+
+    let written = match stream_res {
+        Ok(n) => n,
+        Err(err) => {
+            let _ = fs::remove_file(&part_path);
+            return Err(err);
+        }
+    };
 
     if written == 0 {
         let _ = fs::remove_file(&part_path);
@@ -859,16 +874,31 @@ pub fn download_and_prepare_update(
         let _ = fs::remove_file(&part_path);
     })?;
 
-    // Optional SHA-256 verification when the release publishes a checksum asset.
+    // Strict SHA-256 verification whenever the release publishes a checksum asset.
     let mut verified_sha256 = None;
-    if let Some(checksum_url) = release.checksum_asset_url.as_deref()
-        && let Ok(resp) = agent
+    if let Some(checksum_url) = release.checksum_asset_url.as_deref() {
+        let resp = agent
             .get(checksum_url)
             .header("User-Agent", &user_agent)
             .call()
-        && let Ok(checksum_text) = resp.into_body().read_to_string()
-        && let Some(expected) = parse_sha256_from_checksums(&checksum_text, &asset.name)
-    {
+            .inspect_err(|_| {
+                let _ = fs::remove_file(&part_path);
+            })
+            .context("下载 SHA-256 校验文件失败，为保障安全已中止内置更新")?;
+        let checksum_text = resp
+            .into_body()
+            .read_to_string()
+            .inspect_err(|_| {
+                let _ = fs::remove_file(&part_path);
+            })
+            .context("读取 SHA-256 校验文件失败")?;
+        let Some(expected) = parse_sha256_from_checksums(&checksum_text, &asset.name) else {
+            let _ = fs::remove_file(&part_path);
+            anyhow::bail!(
+                "校验文件中未找到 {} 对应的 SHA-256 摘要，已中止更新",
+                asset.name
+            );
+        };
         let actual = sha256_file_hex(&part_path)?;
         if actual != expected {
             let _ = fs::remove_file(&part_path);
@@ -1030,6 +1060,7 @@ fn extract_zip_archive(zip_path: &Path, dest_dir: &Path) -> Result<()> {
             return Ok(());
         }
 
+        // Pass paths via environment variables (immune to quoting and command injection).
         let ps_status = Command::new("powershell.exe")
             .args([
                 "-NoProfile",
@@ -1037,10 +1068,10 @@ fn extract_zip_archive(zip_path: &Path, dest_dir: &Path) -> Result<()> {
                 "-WindowStyle",
                 "Hidden",
                 "-Command",
-                "param($src, $dst) Expand-Archive -LiteralPath $src -DestinationPath $dst -Force",
+                "Expand-Archive -LiteralPath $env:KIP_ZIP_SRC -DestinationPath $env:KIP_ZIP_DST -Force",
             ])
-            .arg(zip_path)
-            .arg(dest_dir)
+            .env("KIP_ZIP_SRC", zip_path)
+            .env("KIP_ZIP_DST", dest_dir)
             .creation_flags(CREATE_NO_WINDOW)
             .status()
             .context("调用 PowerShell 解压更新包失败")?;
@@ -1138,13 +1169,12 @@ pub fn apply_prepared_update_and_restart(prepared: &PreparedUpdate) -> Result<()
         .unwrap_or(&prepared.staging_dir)
         .to_path_buf();
 
-    // Write marker so the restarted new version can display a confirmation toast.
     let updates_dir = KipConfig::updates_dir();
     let _ = fs::create_dir_all(&updates_dir);
-    let _ = fs::write(
-        updates_dir.join(JUST_UPDATED_MARKER),
-        &prepared.release.version,
-    );
+    let marker_path = updates_dir.join(JUST_UPDATED_MARKER);
+    let error_path = updates_dir.join(UPDATE_ERROR_MARKER);
+    let _ = fs::remove_file(&marker_path);
+    let _ = fs::remove_file(&error_path);
 
     #[cfg(target_os = "windows")]
     {
@@ -1155,12 +1185,22 @@ pub fn apply_prepared_update_and_restart(prepared: &PreparedUpdate) -> Result<()
             &target_dir,
             &exe_name,
             &prepared.staging_dir,
+            &prepared.release.version,
+            &marker_path,
+            &error_path,
         )
     }
 
     #[cfg(not(target_os = "windows"))]
     {
-        apply_unix_self_update(&payload_dir, &prepared.staged_exe, &target_dir, &exe_name)
+        apply_unix_self_update(
+            &payload_dir,
+            &prepared.staged_exe,
+            &target_dir,
+            &exe_name,
+            &prepared.release.version,
+            &marker_path,
+        )
     }
 }
 
@@ -1171,7 +1211,10 @@ const WINDOWS_APPLY_SCRIPT: &str = r#"param(
     [Parameter(Mandatory=$true)][string]$StagedExe,
     [Parameter(Mandatory=$true)][string]$TargetDir,
     [Parameter(Mandatory=$true)][string]$ExeName,
-    [Parameter(Mandatory=$true)][string]$StagingRoot
+    [Parameter(Mandatory=$true)][string]$StagingRoot,
+    [Parameter(Mandatory=$true)][string]$NewVersion,
+    [Parameter(Mandatory=$true)][string]$SuccessMarker,
+    [Parameter(Mandatory=$true)][string]$ErrorMarker
 )
 
 $ErrorActionPreference = 'Stop'
@@ -1186,6 +1229,8 @@ for ($i = 0; $i -lt 130; $i++) {
 
 $stagedExeName = [System.IO.Path]::GetFileName($StagedExe)
 $backups = @()
+$created = @()
+$succeeded = $false
 
 try {
     $files = Get-ChildItem -LiteralPath $PayloadDir -File
@@ -1200,11 +1245,21 @@ try {
         if (Test-Path -LiteralPath $dstPath) {
             Move-Item -LiteralPath $dstPath -Destination $bakPath -Force
             $backups += ,@($dstPath, $bakPath)
+        } else {
+            $created += $dstPath
         }
         Copy-Item -LiteralPath $f.FullName -Destination $dstPath -Force
     }
+    [System.IO.File]::WriteAllText($SuccessMarker, $NewVersion, [System.Text.Encoding]::UTF8)
+    $succeeded = $true
 } catch {
-    # Roll back every replaced file if anything fails.
+    $errMsg = $_.Exception.Message
+    # Roll back overwritten files and remove any newly introduced orphan files.
+    foreach ($orphan in $created) {
+        if (Test-Path -LiteralPath $orphan) {
+            Remove-Item -LiteralPath $orphan -Force -ErrorAction SilentlyContinue
+        }
+    }
     foreach ($pair in $backups) {
         $orig = $pair[0]
         $bak = $pair[1]
@@ -1212,18 +1267,24 @@ try {
             Move-Item -LiteralPath $bak -Destination $orig -Force -ErrorAction SilentlyContinue
         }
     }
-    throw
+    try {
+        [System.IO.File]::WriteAllText($ErrorMarker, $errMsg, [System.Text.Encoding]::UTF8)
+    } catch {}
 }
 
+# Always relaunch Kip (either the updated version or the rolled-back previous version).
 $targetExe = Join-Path $TargetDir $ExeName
-Start-Process -FilePath $targetExe -WorkingDirectory $TargetDir
+if (Test-Path -LiteralPath $targetExe) {
+    Start-Process -FilePath $targetExe -WorkingDirectory $TargetDir
+}
 
-if (Test-Path -LiteralPath $StagingRoot) {
+if ($succeeded -and (Test-Path -LiteralPath $StagingRoot)) {
     Remove-Item -LiteralPath $StagingRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 "#;
 
 #[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
 fn launch_windows_self_updater(
     old_pid: u32,
     payload_dir: &Path,
@@ -1231,6 +1292,9 @@ fn launch_windows_self_updater(
     target_dir: &Path,
     exe_name: &str,
     staging_root: &Path,
+    new_version: &str,
+    success_marker: &Path,
+    error_marker: &Path,
 ) -> Result<()> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -1263,6 +1327,12 @@ fn launch_windows_self_updater(
         .arg(exe_name)
         .arg("-StagingRoot")
         .arg(staging_root)
+        .arg("-NewVersion")
+        .arg(new_version)
+        .arg("-SuccessMarker")
+        .arg(success_marker)
+        .arg("-ErrorMarker")
+        .arg(error_marker)
         .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
         .spawn()
         .context("启动后台自更新脚本失败")?;
@@ -1276,6 +1346,8 @@ fn apply_unix_self_update(
     staged_exe: &Path,
     target_dir: &Path,
     exe_name: &str,
+    new_version: &str,
+    success_marker: &Path,
 ) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
@@ -1285,6 +1357,7 @@ fn apply_unix_self_update(
         .unwrap_or_else(|| exe_name.to_string());
 
     let mut backups: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut created: Vec<PathBuf> = Vec::new();
     let result: Result<()> = (|| {
         for entry in fs::read_dir(payload_dir)? {
             let entry = entry?;
@@ -1306,6 +1379,8 @@ fn apply_unix_self_update(
             if dst.exists() {
                 fs::rename(&dst, &bak)?;
                 backups.push((dst.clone(), bak));
+            } else {
+                created.push(dst.clone());
             }
             fs::copy(&src, &dst)?;
             if dst_name == exe_name {
@@ -1318,12 +1393,16 @@ fn apply_unix_self_update(
     })();
 
     if let Err(err) = result {
+        for orphan in created {
+            let _ = fs::remove_file(&orphan);
+        }
         for (orig, bak) in backups {
             let _ = fs::rename(&bak, &orig);
         }
         return Err(err);
     }
 
+    let _ = fs::write(success_marker, new_version);
     let target_exe = target_dir.join(exe_name);
     Command::new(&target_exe)
         .current_dir(target_dir)
@@ -1332,9 +1411,14 @@ fn apply_unix_self_update(
     Ok(())
 }
 
+/// Startup outcome after cleaning up leftovers from an in-app update attempt.
+pub enum PostUpdateNotice {
+    Updated(String),
+    RolledBack(String),
+}
+
 /// Remove leftover `.kip.bak` backups and staging folders from a completed update.
-/// Returns `Some(version)` if Kip was just restarted from an in-app update.
-pub fn cleanup_previous_update_artifacts() -> Option<String> {
+pub fn cleanup_previous_update_artifacts() -> Option<PostUpdateNotice> {
     if let Ok(current_exe) = std::env::current_exe()
         && let Some(dir) = current_exe.parent()
         && let Ok(entries) = fs::read_dir(dir)
@@ -1364,12 +1448,21 @@ pub fn cleanup_previous_update_artifacts() -> Option<String> {
         }
     }
 
+    let err_marker = updates_dir.join(UPDATE_ERROR_MARKER);
+    if let Ok(err) = fs::read_to_string(&err_marker) {
+        let _ = fs::remove_file(&err_marker);
+        let trimmed = err.trim().to_string();
+        if !trimmed.is_empty() {
+            return Some(PostUpdateNotice::RolledBack(trimmed));
+        }
+    }
+
     let marker = updates_dir.join(JUST_UPDATED_MARKER);
     if let Ok(ver) = fs::read_to_string(&marker) {
         let _ = fs::remove_file(&marker);
-        let trimmed = ver.trim().to_string();
+        let trimmed = ver.trim().trim_start_matches('\u{feff}').to_string();
         if !trimmed.is_empty() {
-            return Some(trimmed);
+            return Some(PostUpdateNotice::Updated(trimmed));
         }
     }
     None
@@ -1594,9 +1687,9 @@ impl UpdateManager {
 
 fn persist_last_checked() -> u64 {
     let ts = now_epoch_secs();
-    let mut cfg = KipConfig::load();
-    cfg.update.last_checked_epoch = ts;
-    let _ = cfg.save();
+    let _ = KipConfig::update_on_disk(|cfg| {
+        cfg.update.last_checked_epoch = ts;
+    });
     ts
 }
 

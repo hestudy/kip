@@ -1,8 +1,11 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use async_channel::Sender;
@@ -10,53 +13,146 @@ use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
 use windows::Storage::Streams::DataWriter;
 use windows::Win32::Foundation::{
-    ERROR_HOTKEY_ALREADY_REGISTERED, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_HOTKEY_ALREADY_REGISTERED, GetLastError, HANDLE,
+    HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateBitmap, CreateCompatibleBitmap,
-    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits,
-    ReleaseDC, SRCCOPY, SelectObject,
+    BI_BITFIELDS, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateBitmap,
+    CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC,
+    DeleteObject, GetDC, GetDIBits, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromPoint, ReleaseDC, SRCCOPY, SelectObject,
 };
-use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
+    SetClipboardData,
+};
+use windows::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId, GetCurrentThreadId};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
-    UnregisterHotKey,
+    GetAsyncKeyState, HOT_KEY_MODIFIERS, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS,
+    KEYBDINPUT, KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
+    RegisterHotKey, SendInput, UnregisterHotKey, VIRTUAL_KEY, VK_CONTROL, VK_LCONTROL, VK_LMENU,
+    VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
-    ShellExecuteW,
+    DragQueryFileW, HDROP, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD,
+    NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows, GWL_EXSTYLE, GetClassNameW,
-    GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongW,
-    GetWindowThreadProcessId, HICON, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, ICONINFO,
-    IsWindowVisible, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
-    PostThreadMessageW, RegisterClassW, RegisterWindowMessageW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE,
-    SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
-    SetForegroundWindow, SetWindowLongW, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_DESTROY,
-    WM_HOTKEY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_USER, WNDCLASSW, WS_EX_APPWINDOW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPED,
+    AllowSetForegroundWindow, AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
+    DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows,
+    FindWindowW, GWL_EXSTYLE, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW,
+    GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, HICON, HWND_BOTTOM,
+    HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, ICONINFO, IsWindowVisible, MF_SEPARATOR,
+    MF_STRING, MSG, PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassW,
+    RegisterWindowMessageW, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow, SetWindowLongW,
+    SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP,
+    WM_NULL, WM_RBUTTONUP, WM_SETICON, WM_USER, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPED,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
-use crate::config::{HotkeyAction, HotkeyBinding, HotkeyConfig};
+use crate::config::{HotkeyAction, HotkeyBinding, HotkeyConfig, SavedWindowBounds};
 use crate::hotkeys::{ProbeResult, RegistrationStatus};
 
 use super::{CapturedScreen, OcrResult, TrayEvent};
 
-/// Ultra-fast native Win32 primary-monitor capture directly into top-down BGRA8 memory.
-/// Avoids any PNG/JPEG encoding and matches GPUI's native RenderImage pixel format directly.
-pub fn capture_primary_screen() -> Result<CapturedScreen> {
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const CF_UNICODETEXT_ID: u32 = 13;
+const CF_DIB_ID: u32 = 8;
+const CF_HDROP_ID: u32 = 15;
+const CF_DIBV5_ID: u32 = 17;
+
+pub struct WinSingleInstance {
+    handle: isize,
+}
+
+impl WinSingleInstance {
+    pub fn acquire_or_activate_existing() -> Option<Self> {
+        unsafe {
+            let Ok(handle) = CreateMutexW(None, false, w!("Local\\KipSingleInstanceMutex")) else {
+                return Some(Self { handle: 0 });
+            };
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                let _ = CloseHandle(handle);
+                // Wake up the already-running instance via its hidden tray window and grant it
+                // foreground activation rights so Windows brings it cleanly to the front.
+                if let Ok(existing) = FindWindowW(w!("KipSystemTrayWindow"), PCWSTR::null())
+                    && !existing.0.is_null()
+                {
+                    let mut existing_pid: u32 = 0;
+                    let _ = GetWindowThreadProcessId(existing, Some(&mut existing_pid));
+                    if existing_pid != 0 {
+                        let _ = AllowSetForegroundWindow(existing_pid);
+                    }
+                    let _ = PostMessageW(Some(existing), WM_TRAY_ACTIVATE, WPARAM(0), LPARAM(0));
+                }
+                return None;
+            }
+            Some(Self {
+                handle: handle.0 as isize,
+            })
+        }
+    }
+}
+
+impl Drop for WinSingleInstance {
+    fn drop(&mut self) {
+        if self.handle != 0 {
+            unsafe {
+                let _ = CloseHandle(HANDLE(self.handle as *mut c_void));
+            }
+            self.handle = 0;
+        }
+    }
+}
+
+/// Ultra-fast native Win32 capture of the monitor currently containing the mouse cursor
+/// (supports multi-monitor setups with arbitrary positive/negative coordinates).
+pub fn capture_active_monitor() -> Result<CapturedScreen> {
     let start = Instant::now();
 
     unsafe {
-        let width = GetSystemMetrics(SM_CXSCREEN);
-        let height = GetSystemMetrics(SM_CYSCREEN);
+        let mut cursor = POINT::default();
+        let _ = GetCursorPos(&mut cursor);
+        let hmon = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+
+        let mut dpi_x: u32 = 96;
+        let mut dpi_y: u32 = 96;
+        let scale_factor = if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y)
+            .is_ok()
+            && dpi_x >= 48
+        {
+            (dpi_x as f32) / 96.0
+        } else {
+            1.0
+        };
+
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let (origin_x, origin_y, width, height) = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            let r = mi.rcMonitor;
+            (r.left, r.top, r.right - r.left, r.bottom - r.top)
+        } else {
+            (
+                0,
+                0,
+                GetSystemMetrics(SM_CXSCREEN),
+                GetSystemMetrics(SM_CYSCREEN),
+            )
+        };
+
         if width <= 0 || height <= 0 {
             anyhow::bail!("Invalid screen dimensions: {}x{}", width, height);
         }
@@ -80,7 +176,17 @@ pub fn capture_primary_screen() -> Result<CapturedScreen> {
         }
 
         let old_obj = SelectObject(mem_dc, bitmap.into());
-        let blit_res = BitBlt(mem_dc, 0, 0, width, height, Some(screen_dc), 0, 0, SRCCOPY);
+        let blit_res = BitBlt(
+            mem_dc,
+            0,
+            0,
+            width,
+            height,
+            Some(screen_dc),
+            origin_x,
+            origin_y,
+            SRCCOPY,
+        );
 
         let mut bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -131,8 +237,9 @@ pub fn capture_primary_screen() -> Result<CapturedScreen> {
         Ok(CapturedScreen {
             width: width as u32,
             height: height as u32,
-            origin_x: 0,
-            origin_y: 0,
+            origin_x,
+            origin_y,
+            scale_factor,
             bgra: Arc::new(bgra),
             capture_elapsed: start.elapsed(),
         })
@@ -441,30 +548,93 @@ fn clean_cjk_ocr_spaces(input: &str) -> String {
     out
 }
 
-pub fn set_active_window_topmost(topmost: bool) {
+fn is_own_gpui_window(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
     unsafe {
-        let hwnd = GetForegroundWindow();
-        if !hwnd.0.is_null() {
-            let insert_after = if topmost {
-                HWND_TOPMOST
-            } else {
-                HWND_NOTOPMOST
-            };
-            let _ = SetWindowPos(
-                hwnd,
-                Some(insert_after),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
+        let mut pid: u32 = 0;
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != GetCurrentProcessId() {
+            return false;
         }
+        let mut cls = [0u16; 64];
+        let len = GetClassNameW(hwnd, &mut cls);
+        if len <= 0 {
+            return false;
+        }
+        let name = String::from_utf16_lossy(&cls[..len as usize]);
+        name == "Zed::Window"
     }
 }
 
-pub fn active_window_handle() -> isize {
-    unsafe { GetForegroundWindow().0 as isize }
+pub fn set_window_topmost(handle: isize, topmost: bool) {
+    if handle == 0 {
+        return;
+    }
+    let hwnd = HWND(handle as *mut c_void);
+    if !is_own_gpui_window(hwnd) {
+        return;
+    }
+    unsafe {
+        let insert_after = if topmost {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
+        let _ = SetWindowPos(
+            hwnd,
+            Some(insert_after),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// Return a verified HWND belonging strictly to this Kip process (`Zed::Window`),
+/// never a third-party foreground application.
+pub fn own_window_handle() -> isize {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if is_own_gpui_window(fg) {
+            return fg.0 as isize;
+        }
+
+        struct SearchState {
+            pid: u32,
+            found: isize,
+        }
+        unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let state = unsafe { &mut *(lparam.0 as *mut SearchState) };
+            let mut pid: u32 = 0;
+            unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+            if pid == state.pid {
+                let mut cls = [0u16; 64];
+                let len = unsafe { GetClassNameW(hwnd, &mut cls) };
+                if len > 0 {
+                    let name = String::from_utf16_lossy(&cls[..len as usize]);
+                    if name == "Zed::Window" {
+                        state.found = hwnd.0 as isize;
+                        return BOOL(0);
+                    }
+                }
+            }
+            BOOL(1)
+        }
+
+        let mut state = SearchState {
+            pid: GetCurrentProcessId(),
+            found: 0,
+        };
+        let _ = EnumWindows(
+            Some(enum_proc),
+            LPARAM(&mut state as *mut SearchState as isize),
+        );
+        state.found
+    }
 }
 
 pub fn hide_window_immediately(handle: isize) {
@@ -791,15 +961,523 @@ impl WinGlobalHotkeyRuntime {
 
 const WM_TRAY_CALLBACK: u32 = WM_USER + 42;
 const WM_TRAY_SHUTDOWN: u32 = WM_USER + 43;
+const WM_TRAY_ACTIVATE: u32 = WM_USER + 44;
 const TRAY_ICON_ID: u32 = 1;
 
 const CMD_TOGGLE: usize = 1001;
 const CMD_SCREENSHOT: usize = 1002;
-const CMD_CLIPBOARD: usize = 1003;
-const CMD_SILENT_OCR: usize = 1004;
-const CMD_SETTINGS: usize = 1005;
-const CMD_CHECK_UPDATE: usize = 1006;
-const CMD_QUIT: usize = 1007;
+const CMD_SELECTION: usize = 1003;
+const CMD_CLIPBOARD: usize = 1004;
+const CMD_SILENT_OCR: usize = 1005;
+const CMD_SETTINGS: usize = 1006;
+const CMD_CHECK_UPDATE: usize = 1007;
+const CMD_QUIT: usize = 1008;
+
+static APP_WINDOW_HICON: OnceLock<isize> = OnceLock::new();
+static TTS_CHILD: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
+
+pub fn apply_app_window_icon(handle: isize) {
+    if handle == 0 {
+        return;
+    }
+    let hicon_raw = *APP_WINDOW_HICON.get_or_init(|| unsafe { create_kip_tray_icon().0 as isize });
+    if hicon_raw == 0 {
+        return;
+    }
+    unsafe {
+        let hwnd = HWND(handle as *mut c_void);
+        let _ = SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(ICON_SMALL as usize)),
+            Some(LPARAM(hicon_raw)),
+        );
+        let _ = SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(ICON_BIG as usize)),
+            Some(LPARAM(hicon_raw)),
+        );
+    }
+}
+
+pub fn get_window_bounds_logical(handle: isize, scale: f32) -> Option<SavedWindowBounds> {
+    if handle == 0 {
+        return None;
+    }
+    let mut r = RECT::default();
+    let ok = unsafe { GetWindowRect(HWND(handle as *mut c_void), &mut r).is_ok() };
+    if !ok {
+        return None;
+    }
+    let s = scale.max(1.0);
+    let width = ((r.right - r.left) as f32) / s;
+    let height = ((r.bottom - r.top) as f32) / s;
+    if width < 320.0 || height < 420.0 {
+        return None;
+    }
+    Some(SavedWindowBounds {
+        x: (r.left as f32) / s,
+        y: (r.top as f32) / s,
+        width,
+        height,
+        scale: s,
+    })
+}
+
+pub fn is_saved_bounds_visible(bounds: &SavedWindowBounds) -> bool {
+    if bounds.width < 320.0
+        || bounds.height < 420.0
+        || bounds.width > 3000.0
+        || bounds.height > 2400.0
+    {
+        return false;
+    }
+    let s = bounds.scale.clamp(1.0, 4.0);
+    let left = (bounds.x * s).round() as i32;
+    let top = (bounds.y * s).round() as i32;
+    let right = left + (bounds.width * s).round() as i32;
+    let bottom = top + (bounds.height * s).round() as i32;
+
+    let (vx, vy, vw, vh) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    };
+    if vw <= 0 || vh <= 0 {
+        return false;
+    }
+    let ix0 = left.max(vx);
+    let iy0 = top.max(vy);
+    let ix1 = right.min(vx + vw);
+    let iy1 = bottom.min(vy + vh);
+    (ix1 - ix0) >= 120 && (iy1 - iy0) >= 80
+}
+
+pub fn is_launch_at_login_enabled() -> bool {
+    Command::new("reg.exe")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+            "/v",
+            "Kip",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+pub fn set_launch_at_login(enabled: bool) -> Result<()> {
+    const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    if enabled {
+        let exe = std::env::current_exe().context("无法获取当前程序路径")?;
+        let quoted = format!("\"{}\"", exe.display());
+        let status = Command::new("reg.exe")
+            .args([
+                "add", RUN_KEY, "/v", "Kip", "/t", "REG_SZ", "/d", &quoted, "/f",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .context("写入开机自启注册表项失败")?;
+        if !status.success() {
+            anyhow::bail!("设置开机自启失败 (reg.exe exit={status})");
+        }
+    } else {
+        let _ = Command::new("reg.exe")
+            .args(["delete", RUN_KEY, "/v", "Kip", "/f"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    Ok(())
+}
+
+pub fn create_desktop_shortcut() -> Result<PathBuf> {
+    let exe = std::env::current_exe().context("无法获取当前程序路径")?;
+    let exe_dir = exe
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    // Pass paths strictly via environment variables (native UTF-16LE, immune to quoting/injection).
+    let script = r#"$ErrorActionPreference = 'Stop'
+$desktop = [Environment]::GetFolderPath('Desktop')
+$lnkPath = Join-Path $desktop 'Kip.lnk'
+$shell = New-Object -ComObject WScript.Shell
+$sc = $shell.CreateShortcut($lnkPath)
+$sc.TargetPath = $env:KIP_TARGET_EXE
+$sc.WorkingDirectory = $env:KIP_TARGET_DIR
+$sc.IconLocation = "$($env:KIP_TARGET_EXE),0"
+$sc.Description = 'Kip - Native GPU OCR & Translator'
+$sc.Save()
+Write-Output $lnkPath
+"#;
+
+    let out = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            script,
+        ])
+        .env("KIP_TARGET_EXE", &exe)
+        .env("KIP_TARGET_DIR", &exe_dir)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .context("创建桌面快捷方式失败")?;
+
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        anyhow::bail!("创建桌面快捷方式失败: {}", err.trim());
+    }
+    let path_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    Ok(PathBuf::from(path_str))
+}
+
+pub fn speak_text(text: &str) {
+    stop_speaking();
+    let spoken: String = text.chars().take(1200).collect();
+
+    // Pass text via process environment block (UTF-16LE on Windows) so Chinese/Unicode never
+    // suffers OEM codepage mojibake in Windows PowerShell 5.1 stdin.
+    let script = r#"
+Add-Type -AssemblyName System.Speech
+$text = $env:KIP_SPEAK_TEXT
+if (-not [string]::IsNullOrWhiteSpace($text)) {
+    $synth = New-Object System.Speech.Synthesis.SpeechSynthesizer
+    $synth.Rate = 0
+    $synth.Speak($text)
+    $synth.Dispose()
+}
+"#;
+
+    if let Ok(child) = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            script,
+        ])
+        .env("KIP_SPEAK_TEXT", &spoken)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+    {
+        let lock = TTS_CHILD.get_or_init(|| Mutex::new(None));
+        if let Ok(mut guard) = lock.lock() {
+            *guard = Some(child);
+        }
+    }
+}
+
+pub fn stop_speaking() {
+    if let Some(lock) = TTS_CHILD.get()
+        && let Ok(mut guard) = lock.lock()
+        && let Some(mut child) = guard.take()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+fn read_clipboard_text_win32() -> Option<String> {
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return None;
+        }
+        let result = (|| {
+            let h = GetClipboardData(CF_UNICODETEXT_ID).ok()?;
+            let ptr = GlobalLock(HGLOBAL(h.0)) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            while *ptr.add(len) != 0 {
+                len += 1;
+                if len > 2_000_000 {
+                    break;
+                }
+            }
+            let slice = std::slice::from_raw_parts(ptr, len);
+            let s = String::from_utf16_lossy(slice);
+            let _ = GlobalUnlock(HGLOBAL(h.0));
+            Some(s)
+        })();
+        let _ = CloseClipboard();
+        result
+    }
+}
+
+pub fn set_clipboard_text(text: &str) {
+    let wide = to_wide_null(text);
+    let byte_len = wide.len() * std::mem::size_of::<u16>();
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return;
+        }
+        let _ = EmptyClipboard();
+        if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, byte_len) {
+            let dst = GlobalLock(hmem) as *mut u16;
+            if !dst.is_null() {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+                let _ = GlobalUnlock(hmem);
+                let _ = SetClipboardData(CF_UNICODETEXT_ID, Some(HANDLE(hmem.0)));
+            }
+        }
+        let _ = CloseClipboard();
+    }
+}
+
+pub fn capture_selected_text() -> Option<(String, Option<String>)> {
+    let prev_text = read_clipboard_text_win32();
+    let seq_before = unsafe { GetClipboardSequenceNumber() };
+
+    let wait_start = Instant::now();
+    while wait_start.elapsed() < Duration::from_millis(320) {
+        let any_mod_down = unsafe {
+            (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0
+                || (GetAsyncKeyState(VK_LCONTROL.0 as i32) as u16 & 0x8000) != 0
+                || (GetAsyncKeyState(VK_RCONTROL.0 as i32) as u16 & 0x8000) != 0
+                || (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0
+                || (GetAsyncKeyState(VK_LMENU.0 as i32) as u16 & 0x8000) != 0
+                || (GetAsyncKeyState(VK_RMENU.0 as i32) as u16 & 0x8000) != 0
+                || (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0
+                || (GetAsyncKeyState(VK_LSHIFT.0 as i32) as u16 & 0x8000) != 0
+                || (GetAsyncKeyState(VK_RSHIFT.0 as i32) as u16 & 0x8000) != 0
+                || (GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0
+                || (GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0
+        };
+        if !any_mod_down {
+            break;
+        }
+        thread::sleep(Duration::from_millis(12));
+    }
+
+    let make_key = |vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    };
+    let inputs = [
+        make_key(VK_CONTROL, KEYBD_EVENT_FLAGS(0)),
+        make_key(VIRTUAL_KEY(b'C' as u16), KEYBD_EVENT_FLAGS(0)),
+        make_key(VIRTUAL_KEY(b'C' as u16), KEYEVENTF_KEYUP),
+        make_key(VK_CONTROL, KEYEVENTF_KEYUP),
+    ];
+    unsafe {
+        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+
+    let poll_start = Instant::now();
+    let mut seq_changed = false;
+    while poll_start.elapsed() < Duration::from_millis(360) {
+        if unsafe { GetClipboardSequenceNumber() } != seq_before {
+            seq_changed = true;
+            thread::sleep(Duration::from_millis(20));
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+
+    if !seq_changed {
+        return None;
+    }
+    let text = read_clipboard_text_win32()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())?;
+    Some((text, prev_text))
+}
+
+pub fn read_clipboard_image() -> Option<CapturedScreen> {
+    let start = Instant::now();
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return None;
+        }
+        let img = read_clipboard_dib_locked(start).or_else(|| read_clipboard_hdrop_image_locked());
+        let _ = CloseClipboard();
+        img
+    }
+}
+
+unsafe fn read_clipboard_dib_locked(start: Instant) -> Option<CapturedScreen> {
+    let handle = unsafe {
+        GetClipboardData(CF_DIBV5_ID)
+            .or_else(|_| GetClipboardData(CF_DIB_ID))
+            .ok()?
+    };
+    let hglobal = HGLOBAL(handle.0);
+    let buf_size = unsafe { GlobalSize(hglobal) };
+    if buf_size < std::mem::size_of::<BITMAPINFOHEADER>() {
+        return None;
+    }
+    let ptr = unsafe { GlobalLock(hglobal) } as *const u8;
+    if ptr.is_null() {
+        return None;
+    }
+
+    let res = (|| {
+        let slice = unsafe { std::slice::from_raw_parts(ptr, buf_size) };
+        let hdr = unsafe { &*(ptr as *const BITMAPINFOHEADER) };
+        let hdr_size = hdr.biSize as usize;
+        if hdr_size < std::mem::size_of::<BITMAPINFOHEADER>() || hdr_size > buf_size {
+            return None;
+        }
+        let comp = hdr.biCompression;
+        if comp != BI_RGB.0 && comp != BI_BITFIELDS.0 {
+            return None;
+        }
+        let w = hdr.biWidth;
+        let h_signed = hdr.biHeight;
+        let bpp = hdr.biBitCount;
+        if w <= 0 || h_signed == 0 || h_signed == i32::MIN || (bpp != 24 && bpp != 32) {
+            return None;
+        }
+        let width = w as u32;
+        let height = h_signed.unsigned_abs();
+        if width > 16_384 || height > 16_384 {
+            return None;
+        }
+        let top_down = h_signed < 0;
+
+        let mut offset = hdr_size;
+        let mut r_mask: u32 = 0x00FF_0000;
+        let mut g_mask: u32 = 0x0000_FF00;
+        let mut b_mask: u32 = 0x0000_00FF;
+        if comp == BI_BITFIELDS.0 {
+            if hdr_size == 40 {
+                let masks_end = offset.checked_add(12)?;
+                if masks_end > buf_size {
+                    return None;
+                }
+                r_mask = u32::from_le_bytes(slice[40..44].try_into().ok()?);
+                g_mask = u32::from_le_bytes(slice[44..48].try_into().ok()?);
+                b_mask = u32::from_le_bytes(slice[48..52].try_into().ok()?);
+                offset = masks_end;
+            } else if hdr_size >= 52 {
+                r_mask = u32::from_le_bytes(slice[40..44].try_into().ok()?);
+                g_mask = u32::from_le_bytes(slice[44..48].try_into().ok()?);
+                b_mask = u32::from_le_bytes(slice[48..52].try_into().ok()?);
+            }
+        }
+        if hdr.biClrUsed > 0 {
+            let palette_bytes = (hdr.biClrUsed as usize).checked_mul(4)?;
+            offset = offset.checked_add(palette_bytes)?;
+        }
+
+        let src_bytes_per_px = (bpp / 8) as usize;
+        let row_unpadded = (width as usize).checked_mul(src_bytes_per_px)?;
+        let src_stride = row_unpadded.checked_add(3)? & !3;
+        let total_src = src_stride.checked_mul(height as usize)?;
+        let end_off = offset.checked_add(total_src)?;
+        if end_off > buf_size {
+            return None;
+        }
+
+        let out_bytes = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?;
+        let mut bgra = vec![0u8; out_bytes];
+        let is_rgba_bitfields = bpp == 32
+            && comp == BI_BITFIELDS.0
+            && r_mask == 0x0000_00FF
+            && g_mask == 0x0000_FF00
+            && b_mask == 0x00FF_0000;
+
+        for y in 0..(height as usize) {
+            let src_y = if top_down {
+                y
+            } else {
+                (height as usize) - 1 - y
+            };
+            let src_row_off = offset + src_y * src_stride;
+            let src_row = &slice[src_row_off..src_row_off + row_unpadded];
+            let dst_row = &mut bgra[y * (width as usize) * 4..(y + 1) * (width as usize) * 4];
+            if src_bytes_per_px == 4 {
+                for x in 0..(width as usize) {
+                    let s = x * 4;
+                    let d = x * 4;
+                    if is_rgba_bitfields {
+                        dst_row[d] = src_row[s + 2];
+                        dst_row[d + 1] = src_row[s + 1];
+                        dst_row[d + 2] = src_row[s];
+                    } else {
+                        dst_row[d] = src_row[s];
+                        dst_row[d + 1] = src_row[s + 1];
+                        dst_row[d + 2] = src_row[s + 2];
+                    }
+                    dst_row[d + 3] = 255;
+                }
+            } else {
+                for x in 0..(width as usize) {
+                    let s = x * 3;
+                    let d = x * 4;
+                    dst_row[d] = src_row[s];
+                    dst_row[d + 1] = src_row[s + 1];
+                    dst_row[d + 2] = src_row[s + 2];
+                    dst_row[d + 3] = 255;
+                }
+            }
+        }
+
+        Some(CapturedScreen {
+            width,
+            height,
+            origin_x: 0,
+            origin_y: 0,
+            scale_factor: 1.0,
+            bgra: Arc::new(bgra),
+            capture_elapsed: start.elapsed(),
+        })
+    })();
+
+    let _ = unsafe { GlobalUnlock(hglobal) };
+    res
+}
+
+unsafe fn read_clipboard_hdrop_image_locked() -> Option<CapturedScreen> {
+    let handle = unsafe { GetClipboardData(CF_HDROP_ID).ok()? };
+    let hdrop = HDROP(handle.0);
+    let count = unsafe { DragQueryFileW(hdrop, 0xFFFF_FFFF, None) };
+    if count == 0 {
+        return None;
+    }
+    let len = unsafe { DragQueryFileW(hdrop, 0, None) } as usize;
+    if len == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; len + 1];
+    let _ = unsafe { DragQueryFileW(hdrop, 0, Some(&mut buf)) };
+    let path_str = String::from_utf16_lossy(&buf[..len]);
+    let path = Path::new(&path_str);
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())?;
+    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "bmp" | "webp") {
+        return None;
+    }
+    super::load_image_file_as_screen(path).ok()
+}
 
 pub fn open_url(url: &str) -> Result<()> {
     let url_w = to_wide_null(url);
@@ -909,6 +1587,38 @@ impl WinSystemTray {
         }
     }
 
+    pub fn show_notification(&self, title: &str, body: &str) {
+        let Ok(g) = self.hwnd.lock() else {
+            return;
+        };
+        let h = *g;
+        if h == 0 {
+            return;
+        }
+        unsafe {
+            let mut nid = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: HWND(h as *mut c_void),
+                uID: TRAY_ICON_ID,
+                uFlags: NIF_INFO,
+                dwInfoFlags: NIIF_INFO,
+                ..Default::default()
+            };
+            for (dst, ch) in nid
+                .szInfoTitle
+                .iter_mut()
+                .take(63)
+                .zip(title.encode_utf16())
+            {
+                *dst = ch;
+            }
+            for (dst, ch) in nid.szInfo.iter_mut().take(255).zip(body.encode_utf16()) {
+                *dst = ch;
+            }
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+
     pub fn shutdown(&self) {
         if let Ok(mut g) = self.hwnd.lock() {
             let h = *g;
@@ -978,6 +1688,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TraySharedState) {
 
     let m_toggle = fmt_item("显示 / 隐藏 Kip", HotkeyAction::ToggleWindow);
     let m_capture = fmt_item("截图识别并翻译", HotkeyAction::ScreenshotOcr);
+    let m_select = fmt_item("划词翻译（选中即译）", HotkeyAction::SelectionTranslate);
     let m_clip = fmt_item("剪贴板快捷翻译", HotkeyAction::ClipboardTranslate);
     let m_silent = fmt_item("静默截图 OCR 并复制", HotkeyAction::SilentOcrCopy);
     let m_settings = to_wide_null("偏好设置…\tCtrl+,");
@@ -988,6 +1699,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TraySharedState) {
         let _ = AppendMenuW(hmenu, MF_STRING, CMD_TOGGLE, PCWSTR(m_toggle.as_ptr()));
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(hmenu, MF_STRING, CMD_SCREENSHOT, PCWSTR(m_capture.as_ptr()));
+        let _ = AppendMenuW(hmenu, MF_STRING, CMD_SELECTION, PCWSTR(m_select.as_ptr()));
         let _ = AppendMenuW(hmenu, MF_STRING, CMD_CLIPBOARD, PCWSTR(m_clip.as_ptr()));
         let _ = AppendMenuW(hmenu, MF_STRING, CMD_SILENT_OCR, PCWSTR(m_silent.as_ptr()));
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
@@ -1020,6 +1732,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TraySharedState) {
         let event = match selected.0 as usize {
             CMD_TOGGLE => Some(TrayEvent::ToggleWindow),
             CMD_SCREENSHOT => Some(TrayEvent::ScreenshotOcr),
+            CMD_SELECTION => Some(TrayEvent::SelectionTranslate),
             CMD_CLIPBOARD => Some(TrayEvent::ClipboardTranslate),
             CMD_SILENT_OCR => Some(TrayEvent::SilentOcrCopy),
             CMD_SETTINGS => Some(TrayEvent::OpenSettings),
@@ -1051,6 +1764,13 @@ unsafe extern "system" fn tray_wnd_proc(
                 }
                 _ => {}
             }
+        }
+        return LRESULT(0);
+    }
+
+    if msg == WM_TRAY_ACTIVATE {
+        if let Some(state) = TRAY_STATE.get() {
+            let _ = state.tx.send_blocking(TrayEvent::ShowWindow);
         }
         return LRESULT(0);
     }
@@ -1232,6 +1952,7 @@ mod tests {
             height: 20,
             origin_x: 0,
             origin_y: 0,
+            scale_factor: 1.0,
             bgra: Arc::new(bgra),
             capture_elapsed: std::time::Duration::ZERO,
         };

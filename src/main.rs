@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     App, Bounds, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind,
-    WindowOptions, prelude::*, px, size,
+    WindowOptions, point, prelude::*, px, size,
 };
 use gpui_platform::application;
 
@@ -22,7 +22,7 @@ use accept::{AcceptScene, CliMode};
 use config::KipConfig;
 use hotkeys::GlobalHotkeyManager;
 use ocr::OcrManager;
-use platform::SystemTrayRuntime;
+use platform::{SingleInstanceGuard, SystemTrayRuntime};
 use ui::capture_overlay::bind_capture_keys;
 use ui::main_window::{KipMainWindow, bind_main_keys};
 use ui::settings_window::SettingsWindow;
@@ -33,6 +33,14 @@ fn main() {
     let process_start = Instant::now();
 
     let headless_smoke = match accept::parse_cli_args() {
+        CliMode::PrintInfo(msg) => {
+            println!("{msg}");
+            return;
+        }
+        CliMode::UsageError(err) => {
+            eprintln!("{err}");
+            std::process::exit(2);
+        }
         CliMode::VerifyOcr {
             image_path,
             engine,
@@ -56,7 +64,17 @@ fn main() {
         CliMode::Normal => false,
     };
 
-    let initial_config = KipConfig::load();
+    // Prevent duplicate resident instances in interactive mode; wake the existing window instead.
+    let _single_instance = if headless_smoke {
+        None
+    } else {
+        match SingleInstanceGuard::acquire_or_activate_existing() {
+            Some(guard) => Some(guard),
+            None => return,
+        }
+    };
+
+    let (initial_config, config_warning) = KipConfig::load_with_recovery();
     let hotkey_manager = GlobalHotkeyManager::start(&initial_config.hotkeys);
     let hotkey_rx = hotkey_manager.receiver();
     let ocr_manager = OcrManager::new();
@@ -72,7 +90,17 @@ fn main() {
         bind_input_keys(cx);
         bind_capture_keys(cx);
 
-        let bounds = Bounds::centered(None, size(px(460.0), px(660.0)), cx);
+        let bounds = if !headless_smoke
+            && let Some(saved) = initial_config.window_bounds
+            && platform::is_saved_bounds_visible(&saved)
+        {
+            Bounds::new(
+                point(px(saved.x), px(saved.y)),
+                size(px(saved.width), px(saved.height)),
+            )
+        } else {
+            Bounds::centered(None, size(px(460.0), px(660.0)), cx)
+        };
 
         let opening = cx.open_window(
             WindowOptions {
@@ -97,6 +125,7 @@ fn main() {
                     KipMainWindow::new(
                         startup_elapsed,
                         initial_config,
+                        config_warning,
                         hotkey_manager,
                         ocr_manager,
                         update_manager,
@@ -185,6 +214,7 @@ fn main() {
         .detach();
     });
 
+    platform::stop_speaking();
     tray.shutdown();
 }
 
@@ -208,6 +238,7 @@ fn run_acceptance_scene(
         bind_capture_keys(cx);
 
         if let Some(tab) = scene.settings_tab() {
+            cfg.dark_mode = scene.settings_dark_mode();
             let bounds = Bounds::centered(None, size(px(820.0), px(620.0)), cx);
             let opening = cx.open_window(
                 WindowOptions {
@@ -291,18 +322,49 @@ fn run_acceptance_scene(
                 move |window, cx| {
                     let startup_elapsed = process_start.elapsed();
                     cx.new(|cx| {
-                        KipMainWindow::new_for_acceptance(
-                            startup_elapsed,
-                            cfg,
-                            hotkey_manager,
-                            ocr_manager,
-                            update_manager,
-                            tray_for_win,
-                            text,
-                            fixtures,
-                            window,
-                            cx,
-                        )
+                        if scene == AcceptScene::MainStates {
+                            KipMainWindow::new_for_acceptance_with_states(
+                                startup_elapsed,
+                                cfg,
+                                hotkey_manager,
+                                ocr_manager,
+                                update_manager,
+                                tray_for_win,
+                                text,
+                                fixtures,
+                                true,
+                                vec![
+                                    crate::config::HistoryEntry {
+                                        source_text: "serendipity".into(),
+                                        summary_translation: "意外发现美好事物的运气；机缘巧合"
+                                            .into(),
+                                        target_lang_label: "简体中文".into(),
+                                        timestamp: 1_766_476_800,
+                                    },
+                                    crate::config::HistoryEntry {
+                                        source_text: "Kip native GPUI optical viewfinder".into(),
+                                        summary_translation: "Kip 原生 GPUI 光学取景器".into(),
+                                        target_lang_label: "简体中文".into(),
+                                        timestamp: 1_766_476_740,
+                                    },
+                                ],
+                                window,
+                                cx,
+                            )
+                        } else {
+                            KipMainWindow::new_for_acceptance(
+                                startup_elapsed,
+                                cfg,
+                                hotkey_manager,
+                                ocr_manager,
+                                update_manager,
+                                tray_for_win,
+                                text,
+                                fixtures,
+                                window,
+                                cx,
+                            )
+                        }
                     })
                 },
             );
@@ -341,5 +403,6 @@ fn run_acceptance_scene(
         }
     });
 
+    platform::stop_speaking();
     tray.shutdown();
 }

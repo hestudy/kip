@@ -12,9 +12,14 @@ use crate::config::{ServiceKind, TranslationConfig, TranslationServiceConfig};
 pub enum Language {
     Auto,
     Chinese,
+    TraditionalChinese,
     English,
     Japanese,
     Korean,
+    French,
+    German,
+    Spanish,
+    Russian,
 }
 
 impl Language {
@@ -22,9 +27,14 @@ impl Language {
         match self {
             Language::Auto => "自动检测",
             Language::Chinese => "简体中文",
+            Language::TraditionalChinese => "繁體中文",
             Language::English => "English",
             Language::Japanese => "日本語",
             Language::Korean => "한국어",
+            Language::French => "Français",
+            Language::German => "Deutsch",
+            Language::Spanish => "Español",
+            Language::Russian => "Русский",
         }
     }
 
@@ -32,9 +42,14 @@ impl Language {
         match self {
             Language::Auto => "auto",
             Language::Chinese => "zh-CN",
+            Language::TraditionalChinese => "zh-TW",
             Language::English => "en",
             Language::Japanese => "ja",
             Language::Korean => "ko",
+            Language::French => "fr",
+            Language::German => "de",
+            Language::Spanish => "es",
+            Language::Russian => "ru",
         }
     }
 
@@ -42,27 +57,42 @@ impl Language {
         match self {
             Language::Auto => "auto-detect",
             Language::Chinese => "zh-Hans",
+            Language::TraditionalChinese => "zh-Hant",
             Language::English => "en",
             Language::Japanese => "ja",
             Language::Korean => "ko",
+            Language::French => "fr",
+            Language::German => "de",
+            Language::Spanish => "es",
+            Language::Russian => "ru",
         }
     }
 
     pub fn deepl_code(self) -> &'static str {
         match self {
             Language::Chinese | Language::Auto => "ZH",
+            Language::TraditionalChinese => "ZH-HANT",
             Language::English => "EN",
             Language::Japanese => "JA",
             Language::Korean => "KO",
+            Language::French => "FR",
+            Language::German => "DE",
+            Language::Spanish => "ES",
+            Language::Russian => "RU",
         }
     }
 
     pub fn prompt_name(self) -> &'static str {
         match self {
             Language::Chinese | Language::Auto => "简体中文",
+            Language::TraditionalChinese => "繁體中文",
             Language::English => "English",
             Language::Japanese => "日本語",
             Language::Korean => "한국어",
+            Language::French => "法语 (Français)",
+            Language::German => "德语 (Deutsch)",
+            Language::Spanish => "西班牙语 (Español)",
+            Language::Russian => "俄语 (Русский)",
         }
     }
 
@@ -70,20 +100,94 @@ impl Language {
         match self {
             Language::Auto => Language::English,
             Language::English => Language::Chinese,
-            Language::Chinese => Language::Japanese,
+            Language::Chinese => Language::TraditionalChinese,
+            Language::TraditionalChinese => Language::Japanese,
             Language::Japanese => Language::Korean,
-            Language::Korean => Language::Auto,
+            Language::Korean => Language::French,
+            Language::French => Language::German,
+            Language::German => Language::Spanish,
+            Language::Spanish => Language::Russian,
+            Language::Russian => Language::Auto,
         }
     }
 
     pub fn next_target(self) -> Self {
         match self {
             Language::Chinese => Language::English,
-            Language::English => Language::Japanese,
+            Language::English => Language::TraditionalChinese,
+            Language::TraditionalChinese => Language::Japanese,
             Language::Japanese => Language::Korean,
-            Language::Korean | Language::Auto => Language::Chinese,
+            Language::Korean => Language::French,
+            Language::French => Language::German,
+            Language::German => Language::Spanish,
+            Language::Spanish => Language::Russian,
+            Language::Russian | Language::Auto => Language::Chinese,
         }
     }
+}
+
+/// Intelligently unwrap PDF / OCR hard line breaks while preserving paragraph blank lines,
+/// hyphenated English word wraps (`exam-\nple` -> `example`), and bullet/list items.
+pub fn smart_join_broken_lines(input: &str) -> String {
+    let normalized = input.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    if lines.len() <= 1 {
+        return normalized;
+    }
+
+    let mut out = String::with_capacity(normalized.len());
+    for (idx, raw_line) in lines.iter().enumerate() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            if !out.ends_with("\n\n") && !out.is_empty() {
+                out.push_str("\n\n");
+            }
+            continue;
+        }
+
+        let is_list_item = trimmed.starts_with("- ")
+            || trimmed.starts_with("• ")
+            || trimmed.starts_with("* ")
+            || trimmed
+                .split_once(". ")
+                .is_some_and(|(num, _)| !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()));
+
+        if out.is_empty() || out.ends_with("\n\n") {
+            out.push_str(trimmed);
+        } else if is_list_item {
+            out.push('\n');
+            out.push_str(trimmed);
+        } else if out.ends_with('-')
+            && !out.ends_with("--")
+            && trimmed
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic())
+        {
+            // Unwrap English hyphenated line break (`inter-\nnational` -> `international`)
+            out.pop();
+            out.push_str(trimmed);
+        } else {
+            let prev_cjk = out.chars().last().is_some_and(is_cjk_char);
+            let next_cjk = trimmed.chars().next().is_some_and(is_cjk_char);
+            if !(prev_cjk && next_cjk) {
+                out.push(' ');
+            }
+            out.push_str(trimmed);
+        }
+
+        let _ = idx;
+    }
+
+    out
+}
+
+fn is_cjk_char(c: char) -> bool {
+    ('\u{4E00}'..='\u{9FFF}').contains(&c)
+        || ('\u{3040}'..='\u{30FF}').contains(&c)
+        || ('\u{AC00}'..='\u{D7AF}').contains(&c)
+        || ('\u{3000}'..='\u{303F}').contains(&c)
+        || ('\u{FF00}'..='\u{FFEF}').contains(&c)
 }
 
 #[derive(Clone, Debug)]
@@ -932,6 +1036,32 @@ mod tests {
         assert_eq!(long_cards.len(), 2);
         assert_eq!(long_cards[0].1.tag, "BING");
         assert_eq!(long_cards[1].1.tag, "GOOG");
+    }
+
+    #[test]
+    fn smart_join_broken_lines_unwraps_pdf_paragraphs_and_hyphens() {
+        let pdf = "This is a para-\ngraph broken across\nmultiple lines.\n\nSecond 中文\n段落。\n- item 1\n- item 2";
+        let joined = smart_join_broken_lines(pdf);
+        assert_eq!(
+            joined,
+            "This is a paragraph broken across multiple lines.\n\nSecond 中文段落。\n- item 1\n- item 2"
+        );
+    }
+
+    #[test]
+    fn language_cycle_covers_all_supported_languages() {
+        let mut lang = Language::Auto;
+        let mut seen = Vec::new();
+        for _ in 0..10 {
+            seen.push(lang);
+            lang = lang.next_source();
+        }
+        assert_eq!(lang, Language::Auto);
+        assert!(seen.contains(&Language::French));
+        assert!(seen.contains(&Language::German));
+        assert!(seen.contains(&Language::Spanish));
+        assert!(seen.contains(&Language::Russian));
+        assert!(seen.contains(&Language::TraditionalChinese));
     }
 
     #[test]

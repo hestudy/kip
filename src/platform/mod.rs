@@ -1,27 +1,50 @@
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_channel::Sender;
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
 use smallvec::smallvec;
 
-use crate::config::{HotkeyAction, HotkeyBinding, HotkeyConfig};
+use crate::config::{HotkeyAction, HotkeyBinding, HotkeyConfig, SavedWindowBounds};
 use crate::hotkeys::{ProbeResult, RegistrationStatus};
 
 #[cfg(target_os = "windows")]
 mod windows;
+
+/// Ensures only one interactive Kip instance runs at a time; subsequent launches wake
+/// the existing instance's main window and exit cleanly.
+pub struct SingleInstanceGuard {
+    #[cfg(target_os = "windows")]
+    _inner: windows::WinSingleInstance,
+}
+
+impl SingleInstanceGuard {
+    pub fn acquire_or_activate_existing() -> Option<Self> {
+        #[cfg(target_os = "windows")]
+        {
+            windows::WinSingleInstance::acquire_or_activate_existing().map(|_inner| Self { _inner })
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Some(Self {})
+        }
+    }
+}
 
 /// A captured desktop frame in raw BGRA8 layout (zero-copy friendly for GPUI RenderImage).
 #[derive(Clone)]
 pub struct CapturedScreen {
     pub width: u32,
     pub height: u32,
-    /// Origin in physical screen pixels (for multi-monitor support later).
+    /// Origin in physical screen pixels (for multi-monitor support).
     pub origin_x: i32,
     pub origin_y: i32,
+    /// Effective DPI scale factor of the captured monitor (`dpi / 96.0`).
+    pub scale_factor: f32,
     /// Raw top-down BGRA8 pixels (4 bytes per pixel, alpha forced to 255).
     pub bgra: Arc<Vec<u8>>,
     pub capture_elapsed: Duration,
@@ -60,6 +83,7 @@ impl CapturedScreen {
             height: ch,
             origin_x: self.origin_x + x0 as i32,
             origin_y: self.origin_y + y0 as i32,
+            scale_factor: self.scale_factor,
             bgra: Arc::new(out),
             capture_elapsed: start.elapsed(),
         })
@@ -74,15 +98,182 @@ pub struct OcrResult {
     pub note: Option<String>,
 }
 
-/// Capture the primary display instantaneously using the native OS backend.
-pub fn capture_primary_screen() -> Result<CapturedScreen> {
+/// Capture the display currently containing the mouse cursor (supports multi-monitor setups).
+pub fn capture_active_monitor() -> Result<CapturedScreen> {
     #[cfg(target_os = "windows")]
     {
-        windows::capture_primary_screen()
+        windows::capture_active_monitor()
     }
     #[cfg(not(target_os = "windows"))]
     {
         anyhow::bail!("Native screen capture not implemented on this platform yet")
+    }
+}
+
+/// Load a local image file (PNG/JPEG/BMP/WebP) into a `CapturedScreen` for OCR.
+pub fn load_image_file_as_screen(path: &Path) -> Result<CapturedScreen> {
+    let start = Instant::now();
+    let dyn_img =
+        image::open(path).with_context(|| format!("无法读取图片文件: {}", path.display()))?;
+    let rgba = dyn_img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 {
+        anyhow::bail!("图片尺寸为空");
+    }
+    let mut bgra = Vec::with_capacity((w as usize) * (h as usize) * 4);
+    for px in rgba.pixels() {
+        bgra.push(px[2]);
+        bgra.push(px[1]);
+        bgra.push(px[0]);
+        bgra.push(255);
+    }
+    Ok(CapturedScreen {
+        width: w,
+        height: h,
+        origin_x: 0,
+        origin_y: 0,
+        scale_factor: 1.0,
+        bgra: Arc::new(bgra),
+        capture_elapsed: start.elapsed(),
+    })
+}
+
+/// Read an image from the OS clipboard (screenshots or copied image files) if available.
+pub fn read_clipboard_image() -> Option<CapturedScreen> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::read_clipboard_image()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+/// Grab the currently highlighted text in the active foreground application by simulating
+/// Ctrl+C safely and waiting for clipboard sequence change. Returns `(captured_text, previous_clipboard)`.
+pub fn capture_selected_text() -> Option<(String, Option<String>)> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::capture_selected_text()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+/// Restore previous clipboard text after selection capture so we don't clobber the user's clipboard.
+pub fn restore_clipboard_text(previous: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        windows::set_clipboard_text(previous);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = previous;
+    }
+}
+
+/// Apply Kip's synthesized 'K' icon to a native window (taskbar & Alt+Tab).
+pub fn apply_app_window_icon(handle: isize) {
+    #[cfg(target_os = "windows")]
+    {
+        windows::apply_app_window_icon(handle);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = handle;
+    }
+}
+
+/// Query whether Kip is registered to launch automatically at OS login.
+pub fn is_launch_at_login_enabled() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::is_launch_at_login_enabled()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+/// Enable or disable OS launch-at-login for the current Kip executable.
+pub fn set_launch_at_login(enabled: bool) -> Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::set_launch_at_login(enabled)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = enabled;
+        anyhow::bail!("当前平台暂未接入开机自启")
+    }
+}
+
+/// Create a desktop shortcut pointing to the current Kip executable.
+pub fn create_desktop_shortcut() -> Result<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::create_desktop_shortcut()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        anyhow::bail!("当前平台暂不支持创建桌面快捷方式")
+    }
+}
+
+/// Speak text aloud using the OS native offline speech synthesizer (non-blocking, replaces prior speech).
+pub fn speak_text(text: &str) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::speak_text(trimmed);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("say").arg(trimmed).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("spd-say").arg(trimmed).spawn();
+    }
+}
+
+/// Stop any active speech synthesis playback.
+pub fn stop_speaking() {
+    #[cfg(target_os = "windows")]
+    {
+        windows::stop_speaking();
+    }
+}
+
+/// Read the logical window rect `(x, y, width, height)` of a native window handle.
+pub fn get_window_bounds_logical(handle: isize, scale: f32) -> Option<SavedWindowBounds> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::get_window_bounds_logical(handle, scale)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (handle, scale);
+        None
+    }
+}
+
+/// Check whether saved logical window bounds intersect the active desktop virtual screen.
+pub fn is_saved_bounds_visible(bounds: &SavedWindowBounds) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::is_saved_bounds_visible(bounds)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        bounds.width >= 320.0 && bounds.height >= 420.0
     }
 }
 
@@ -104,23 +295,23 @@ pub fn run_local_ocr(image: &CapturedScreen) -> OcrResult {
     }
 }
 
-/// Toggle OS always-on-top for the currently active window.
-pub fn set_active_window_topmost(topmost: bool) {
+/// Toggle OS always-on-top for a specific Kip native window handle (never third-party apps).
+pub fn set_window_topmost(handle: isize, topmost: bool) {
     #[cfg(target_os = "windows")]
     {
-        windows::set_active_window_topmost(topmost);
+        windows::set_window_topmost(handle, topmost);
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = topmost;
+        let _ = (handle, topmost);
     }
 }
 
-/// Capture an opaque handle to the currently active native window.
-pub fn active_window_handle() -> isize {
+/// Return a verified native window handle belonging to the current Kip process.
+pub fn own_window_handle() -> isize {
     #[cfg(target_os = "windows")]
     {
-        windows::active_window_handle()
+        windows::own_window_handle()
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -262,7 +453,9 @@ pub fn open_url(url: &str) -> Result<()> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayEvent {
     ToggleWindow,
+    ShowWindow,
     ScreenshotOcr,
+    SelectionTranslate,
     ClipboardTranslate,
     SilentOcrCopy,
     OpenSettings,
@@ -303,6 +496,17 @@ impl SystemTrayRuntime {
         }
     }
 
+    pub fn show_notification(&self, title: &str, body: &str) {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner.show_notification(title, body);
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (title, body);
+        }
+    }
+
     pub fn shutdown(&self) {
         #[cfg(target_os = "windows")]
         {
@@ -331,6 +535,7 @@ mod tests {
             height: h,
             origin_x: 100,
             origin_y: 50,
+            scale_factor: 1.0,
             bgra: Arc::new(bgra),
             capture_elapsed: Duration::from_millis(5),
         }

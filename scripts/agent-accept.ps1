@@ -224,10 +224,12 @@ try {
     $scenes = @(
         "main_long_text",
         "main_light",
+        "main_states",
         "settings_translation",
         "settings_ocr",
         "settings_hotkeys",
-        "settings_general"
+        "settings_general",
+        "settings_light"
     )
 
     foreach ($scene in $scenes) {

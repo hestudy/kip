@@ -24,12 +24,18 @@ actions!(
         Down,
         SelectLeft,
         SelectRight,
+        SelectUp,
+        SelectDown,
+        SelectHome,
+        SelectEnd,
         SelectAll,
         Home,
         End,
         Paste,
         Cut,
         Copy,
+        Undo,
+        Redo,
         Submit,
         InsertNewline,
     ]
@@ -45,6 +51,10 @@ pub fn bind_input_keys(cx: &mut App) {
         KeyBinding::new("down", Down, Some("KipTextInput")),
         KeyBinding::new("shift-left", SelectLeft, Some("KipTextInput")),
         KeyBinding::new("shift-right", SelectRight, Some("KipTextInput")),
+        KeyBinding::new("shift-up", SelectUp, Some("KipTextInput")),
+        KeyBinding::new("shift-down", SelectDown, Some("KipTextInput")),
+        KeyBinding::new("shift-home", SelectHome, Some("KipTextInput")),
+        KeyBinding::new("shift-end", SelectEnd, Some("KipTextInput")),
         KeyBinding::new("home", Home, Some("KipTextInput")),
         KeyBinding::new("end", End, Some("KipTextInput")),
         KeyBinding::new("enter", Submit, Some("KipTextInput")),
@@ -54,11 +64,16 @@ pub fn bind_input_keys(cx: &mut App) {
         KeyBinding::new("ctrl-v", Paste, Some("KipTextInput")),
         KeyBinding::new("ctrl-c", Copy, Some("KipTextInput")),
         KeyBinding::new("ctrl-x", Cut, Some("KipTextInput")),
+        KeyBinding::new("ctrl-z", Undo, Some("KipTextInput")),
+        KeyBinding::new("ctrl-y", Redo, Some("KipTextInput")),
+        KeyBinding::new("ctrl-shift-z", Redo, Some("KipTextInput")),
         // macOS bindings
         KeyBinding::new("cmd-a", SelectAll, Some("KipTextInput")),
         KeyBinding::new("cmd-v", Paste, Some("KipTextInput")),
         KeyBinding::new("cmd-c", Copy, Some("KipTextInput")),
         KeyBinding::new("cmd-x", Cut, Some("KipTextInput")),
+        KeyBinding::new("cmd-z", Undo, Some("KipTextInput")),
+        KeyBinding::new("cmd-shift-z", Redo, Some("KipTextInput")),
     ]);
 }
 
@@ -66,6 +81,7 @@ pub fn bind_input_keys(cx: &mut App) {
 pub enum TextInputEvent {
     Changed,
     Submit(String),
+    PasteImage,
 }
 
 struct LineSpan {
@@ -184,6 +200,12 @@ impl LaidOutText {
     }
 }
 
+#[derive(Clone)]
+struct EditSnapshot {
+    content: SharedString,
+    selected_range: Range<usize>,
+}
+
 pub struct KipTextInput {
     focus_handle: FocusHandle,
     content: SharedString,
@@ -194,6 +216,8 @@ pub struct KipTextInput {
     last_layout: Option<LaidOutText>,
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
+    undo_stack: Vec<EditSnapshot>,
+    redo_stack: Vec<EditSnapshot>,
     theme_mode: ThemeMode,
     masked: bool,
     multiline: bool,
@@ -223,6 +247,8 @@ impl KipTextInput {
             last_layout: None,
             last_bounds: None,
             is_selecting: false,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
             theme_mode,
             masked: false,
             multiline: false,
@@ -267,6 +293,17 @@ impl KipTextInput {
         cx.notify();
     }
 
+    fn push_undo_snapshot(&mut self) {
+        if self.undo_stack.len() >= 100 {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(EditSnapshot {
+            content: self.content.clone(),
+            selected_range: self.selected_range.clone(),
+        });
+        self.redo_stack.clear();
+    }
+
     pub fn set_text(&mut self, text: impl Into<String>, window: &Window, cx: &mut Context<Self>) {
         let raw = text.into().replace("\r\n", "\n").replace('\r', "\n");
         let s = if self.multiline {
@@ -274,6 +311,9 @@ impl KipTextInput {
         } else {
             raw.replace('\n', " ")
         };
+        if s != self.content.as_ref() {
+            self.push_undo_snapshot();
+        }
         let len = s.len();
         self.content = s.into();
         self.selected_range = len..len;
@@ -282,6 +322,42 @@ impl KipTextInput {
         window.notify_text_input_changed(&self.focus_handle);
         cx.emit(TextInputEvent::Changed);
         cx.notify();
+    }
+
+    fn undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(prev) = self.undo_stack.pop() {
+            self.redo_stack.push(EditSnapshot {
+                content: self.content.clone(),
+                selected_range: self.selected_range.clone(),
+            });
+            self.content = prev.content;
+            let len = self.content.len();
+            self.selected_range =
+                prev.selected_range.start.min(len)..prev.selected_range.end.min(len);
+            self.selection_reversed = false;
+            self.marked_range = None;
+            window.notify_text_input_changed(&self.focus_handle);
+            cx.emit(TextInputEvent::Changed);
+            cx.notify();
+        }
+    }
+
+    fn redo(&mut self, _: &Redo, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(next) = self.redo_stack.pop() {
+            self.undo_stack.push(EditSnapshot {
+                content: self.content.clone(),
+                selected_range: self.selected_range.clone(),
+            });
+            self.content = next.content;
+            let len = self.content.len();
+            self.selected_range =
+                next.selected_range.start.min(len)..next.selected_range.end.min(len);
+            self.selection_reversed = false;
+            self.marked_range = None;
+            window.notify_text_input_changed(&self.focus_handle);
+            cx.emit(TextInputEvent::Changed);
+            cx.notify();
+        }
     }
 
     pub fn clear(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -336,6 +412,40 @@ impl KipTextInput {
         self.select_to(self.next_boundary(self.cursor_offset()), window, cx);
     }
 
+    fn select_up(&mut self, _: &SelectUp, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.multiline {
+            self.select_to(0, window, cx);
+            return;
+        }
+        if let Some(layout) = self.last_layout.as_ref() {
+            let pos = layout.position_for_byte_index(self.cursor_offset());
+            let target_y = (pos.y - layout.line_height * 0.6).max(px(0.0));
+            let next = layout.closest_index_for_local_point(point(pos.x, target_y));
+            self.select_to(next, window, cx);
+        }
+    }
+
+    fn select_down(&mut self, _: &SelectDown, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.multiline {
+            self.select_to(self.content.len(), window, cx);
+            return;
+        }
+        if let Some(layout) = self.last_layout.as_ref() {
+            let pos = layout.position_for_byte_index(self.cursor_offset());
+            let target_y = pos.y + layout.line_height * 1.4;
+            let next = layout.closest_index_for_local_point(point(pos.x, target_y));
+            self.select_to(next, window, cx);
+        }
+    }
+
+    fn select_home(&mut self, _: &SelectHome, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(0, window, cx);
+    }
+
+    fn select_end(&mut self, _: &SelectEnd, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.content.len(), window, cx);
+    }
+
     fn select_all(&mut self, _: &SelectAll, window: &mut Window, cx: &mut Context<Self>) {
         self.move_to(0, window, cx);
         self.select_to(self.content.len(), window, cx);
@@ -384,7 +494,11 @@ impl KipTextInput {
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+        if let Some(text) = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .filter(|s| !s.is_empty())
+        {
             let norm = text.replace("\r\n", "\n").replace('\r', "\n");
             let cleaned = if self.multiline {
                 norm
@@ -392,6 +506,9 @@ impl KipTextInput {
                 norm.replace('\n', " ")
             };
             self.replace_text_in_range(None, &cleaned, window, cx);
+        } else if self.multiline {
+            // Clipboard has no text — notify parent to check for an image (screenshot/file) for OCR.
+            cx.emit(TextInputEvent::PasteImage);
         }
     }
 
@@ -418,12 +535,62 @@ impl KipTextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let pos = self.index_for_mouse_position(event.position);
+        if event.click_count >= 3 {
+            // Triple-click selects the entire paragraph
+            let (start, end) = self.paragraph_bounds_at(pos);
+            self.is_selecting = false;
+            self.selected_range = start..end;
+            self.selection_reversed = false;
+            window.notify_text_selection_changed(&self.focus_handle);
+            cx.notify();
+            return;
+        }
+        if event.click_count == 2 {
+            // Double-click selects the clicked word
+            let (start, end) = self.word_bounds_at(pos);
+            self.is_selecting = false;
+            self.selected_range = start..end;
+            self.selection_reversed = false;
+            window.notify_text_selection_changed(&self.focus_handle);
+            cx.notify();
+            return;
+        }
         self.is_selecting = true;
         if event.modifiers.shift {
-            self.select_to(self.index_for_mouse_position(event.position), window, cx);
+            self.select_to(pos, window, cx);
         } else {
-            self.move_to(self.index_for_mouse_position(event.position), window, cx);
+            self.move_to(pos, window, cx);
         }
+    }
+
+    fn word_bounds_at(&self, offset: usize) -> (usize, usize) {
+        let s = self.content.as_ref();
+        if s.is_empty() {
+            return (0, 0);
+        }
+        let target = offset.min(s.len());
+        for (idx, word) in s.split_word_bound_indices() {
+            let end = idx + word.len();
+            if target >= idx && target <= end {
+                return (idx, end);
+            }
+        }
+        (target, target)
+    }
+
+    fn paragraph_bounds_at(&self, offset: usize) -> (usize, usize) {
+        let s = self.content.as_ref();
+        if s.is_empty() {
+            return (0, 0);
+        }
+        let target = offset.min(s.len());
+        let start = s[..target].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let end = s[target..]
+            .find('\n')
+            .map(|rel| target + rel)
+            .unwrap_or(s.len());
+        (start, end)
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
@@ -481,7 +648,12 @@ impl KipTextInput {
             return 0;
         };
         let local = point(position.x - bounds.left(), position.y - bounds.top());
-        layout.closest_index_for_local_point(local)
+        let layout_idx = layout.closest_index_for_local_point(local);
+        if self.masked {
+            masked_byte_offset_to_raw(self.content.as_ref(), layout_idx)
+        } else {
+            layout_idx.min(self.content.len())
+        }
     }
 
     fn offset_from_utf16(&self, offset: usize) -> usize {
@@ -608,6 +780,7 @@ impl EntityInputHandler for KipTextInput {
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
 
+        self.push_undo_snapshot();
         let updated =
             self.content[0..range.start].to_owned() + new_text + &self.content[range.end..];
         self.content = updated.into();
@@ -1022,7 +1195,11 @@ impl Render for KipTextInput {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = KipPalette::for_mode(self.theme_mode);
         let entity_id = cx.entity_id();
-        let line_h = self.font_size_px + 7.5;
+        let line_h = if self.multiline {
+            22.0
+        } else {
+            self.font_size_px + 7.5
+        };
 
         let inner = InputTextElement {
             input: cx.entity(),
@@ -1038,15 +1215,14 @@ impl Render for KipTextInput {
                 .min_h(px(self.min_height_px))
                 .max_h(px(self.max_height_px))
                 .overflow_y_scroll()
-                .py(px(2.0))
-                .pr(px(4.0))
-                .child(inner)
+                .child(div().w_full().py(px(6.0)).pr(px(4.0)).child(inner))
                 .into_any_element()
         } else {
             div()
                 .w_full()
-                .min_h(px(self.min_height_px))
-                .py(px(2.0))
+                .h(px(self.min_height_px))
+                .flex()
+                .items_center()
                 .overflow_hidden()
                 .child(inner)
                 .into_any_element()
@@ -1066,12 +1242,18 @@ impl Render for KipTextInput {
             .on_action(cx.listener(Self::down))
             .on_action(cx.listener(Self::select_left))
             .on_action(cx.listener(Self::select_right))
+            .on_action(cx.listener(Self::select_up))
+            .on_action(cx.listener(Self::select_down))
+            .on_action(cx.listener(Self::select_home))
+            .on_action(cx.listener(Self::select_end))
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::home))
             .on_action(cx.listener(Self::end))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
+            .on_action(cx.listener(Self::undo))
+            .on_action(cx.listener(Self::redo))
             .on_action(cx.listener(Self::submit))
             .on_action(cx.listener(Self::insert_newline))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
@@ -1091,9 +1273,36 @@ impl Focusable for KipTextInput {
     }
 }
 
+/// Convert a UTF-8 byte offset inside a `'•'`-masked string (3 bytes per char) back into a
+/// valid UTF-8 character-boundary byte offset inside `raw`.
+fn masked_byte_offset_to_raw(raw: &str, masked_byte_offset: usize) -> usize {
+    let bullet_len = '•'.len_utf8(); // 3 bytes
+    let char_idx = masked_byte_offset / bullet_len;
+    raw.char_indices()
+        .nth(char_idx)
+        .map(|(byte_idx, _)| byte_idx)
+        .unwrap_or(raw.len())
+}
+
 #[cfg(test)]
 mod tests {
+    use super::masked_byte_offset_to_raw;
     use unicode_segmentation::UnicodeSegmentation;
+
+    #[test]
+    fn masked_offset_mapping_respects_unicode_char_boundaries() {
+        let raw = "a测b🔑";
+        assert_eq!(masked_byte_offset_to_raw(raw, 0), 0);
+        assert_eq!(masked_byte_offset_to_raw(raw, 3), 1);
+        assert_eq!(masked_byte_offset_to_raw(raw, 6), 4);
+        assert_eq!(masked_byte_offset_to_raw(raw, 9), 5);
+        assert_eq!(masked_byte_offset_to_raw(raw, 12), 9);
+        assert_eq!(masked_byte_offset_to_raw(raw, 999), 9);
+        for byte_off in 0..=15 {
+            let mapped = masked_byte_offset_to_raw(raw, byte_off);
+            assert!(raw.is_char_boundary(mapped));
+        }
+    }
 
     fn utf8_to_utf16(content: &str, offset: usize) -> usize {
         let mut utf16 = 0;

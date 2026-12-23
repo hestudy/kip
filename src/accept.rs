@@ -16,6 +16,8 @@ use crate::ui::settings_window::SettingsTab;
 pub enum CliMode {
     Normal,
     HeadlessSmoke,
+    PrintInfo(String),
+    UsageError(String),
     AcceptScene {
         scene: AcceptScene,
         out_dir: PathBuf,
@@ -32,10 +34,12 @@ pub enum CliMode {
 pub enum AcceptScene {
     MainLongText,
     MainLight,
+    MainStates,
     SettingsTranslation,
     SettingsOcr,
     SettingsHotkeys,
     SettingsGeneral,
+    SettingsLight,
 }
 
 impl AcceptScene {
@@ -43,10 +47,12 @@ impl AcceptScene {
         match s.trim().to_lowercase().as_str() {
             "main_long_text" => Some(Self::MainLongText),
             "main_light" => Some(Self::MainLight),
+            "main_states" => Some(Self::MainStates),
             "settings_translation" => Some(Self::SettingsTranslation),
             "settings_ocr" => Some(Self::SettingsOcr),
             "settings_hotkeys" => Some(Self::SettingsHotkeys),
             "settings_general" => Some(Self::SettingsGeneral),
+            "settings_light" => Some(Self::SettingsLight),
             _ => None,
         }
     }
@@ -55,10 +61,12 @@ impl AcceptScene {
         match self {
             Self::MainLongText => "main_long_text",
             Self::MainLight => "main_light",
+            Self::MainStates => "main_states",
             Self::SettingsTranslation => "settings_translation",
             Self::SettingsOcr => "settings_ocr",
             Self::SettingsHotkeys => "settings_hotkeys",
             Self::SettingsGeneral => "settings_general",
+            Self::SettingsLight => "settings_light",
         }
     }
 
@@ -67,86 +75,130 @@ impl AcceptScene {
             Self::SettingsTranslation => Some(SettingsTab::Translation),
             Self::SettingsOcr => Some(SettingsTab::Ocr),
             Self::SettingsHotkeys => Some(SettingsTab::Hotkeys),
-            Self::SettingsGeneral => Some(SettingsTab::General),
+            Self::SettingsGeneral | Self::SettingsLight => Some(SettingsTab::General),
             _ => None,
         }
+    }
+
+    pub fn settings_dark_mode(self) -> bool {
+        !matches!(self, Self::SettingsLight)
     }
 }
 
 pub fn parse_cli_args() -> CliMode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--headless-smoke" => {
-                return CliMode::HeadlessSmoke;
+    if args.is_empty() {
+        return CliMode::Normal;
+    }
+
+    match args[0].as_str() {
+        "-h" | "--help" => CliMode::PrintInfo(format!(
+            "Kip {} — 极速原生 OCR 与多引擎翻译工具\n\n用法:\n  kip.exe                                   启动桌面应用\n  kip.exe --version                         显示版本号\n  kip.exe --verify-ocr <图片路径> [--engine system|rapidocr|vlm] [--out <json>]\n  kip.exe --accept-scene <场景名> [--out <目录>] [--auto-close-ms <ms>]\n  kip.exe --headless-smoke                  启动无头冒烟检查\n",
+            env!("CARGO_PKG_VERSION")
+        )),
+        "-V" | "--version" => CliMode::PrintInfo(format!("kip {}", env!("CARGO_PKG_VERSION"))),
+        "--headless-smoke" => {
+            if args.len() > 1 {
+                return CliMode::UsageError(format!("未知参数: {}", args[1]));
             }
-            "--accept-scene" => {
-                let scene_name = args
-                    .get(i + 1)
-                    .map(String::as_str)
-                    .unwrap_or("main_long_text");
-                let scene = AcceptScene::parse(scene_name).unwrap_or(AcceptScene::MainLongText);
-                let mut out_dir = PathBuf::from(".accept-artifacts");
-                let mut auto_close_ms = 9000u64;
-                let mut j = i + 2;
-                while j < args.len() {
-                    if args[j] == "--out"
-                        && let Some(v) = args.get(j + 1)
-                    {
+            CliMode::HeadlessSmoke
+        }
+        "--accept-scene" => {
+            let Some(scene_name) = args.get(1) else {
+                return CliMode::UsageError(
+                    "缺少场景名，例如: --accept-scene main_long_text".into(),
+                );
+            };
+            let Some(scene) = AcceptScene::parse(scene_name) else {
+                return CliMode::UsageError(format!(
+                    "未知的验收场景 '{scene_name}'（可选: main_long_text, main_light, settings_translation, settings_ocr, settings_hotkeys, settings_general）"
+                ));
+            };
+            let mut out_dir = PathBuf::from(".accept-artifacts");
+            let mut auto_close_ms = 9000u64;
+            let mut j = 2;
+            while j < args.len() {
+                match args[j].as_str() {
+                    "--out" => {
+                        let Some(v) = args.get(j + 1) else {
+                            return CliMode::UsageError("--out 缺少输出目录参数".into());
+                        };
                         out_dir = PathBuf::from(v);
                         j += 2;
-                    } else if args[j] == "--auto-close-ms"
-                        && let Some(v) = args.get(j + 1)
-                        && let Ok(ms) = v.parse::<u64>()
-                    {
+                    }
+                    "--auto-close-ms" => {
+                        let Some(v) = args.get(j + 1) else {
+                            return CliMode::UsageError("--auto-close-ms 缺少毫秒数".into());
+                        };
+                        let Ok(ms) = v.parse::<u64>() else {
+                            return CliMode::UsageError(format!("无效的 --auto-close-ms 值: {v}"));
+                        };
                         auto_close_ms = ms;
                         j += 2;
-                    } else {
-                        j += 1;
+                    }
+                    other => {
+                        return CliMode::UsageError(format!("未知参数: {other}"));
                     }
                 }
-                return CliMode::AcceptScene {
-                    scene,
-                    out_dir,
-                    auto_close_ms,
-                };
             }
-            "--verify-ocr" => {
-                let image_path = args.get(i + 1).map(PathBuf::from).unwrap_or_default();
-                let mut engine = None;
-                let mut out_json = None;
-                let mut j = i + 2;
-                while j < args.len() {
-                    if args[j] == "--engine"
-                        && let Some(v) = args.get(j + 1)
-                    {
+            CliMode::AcceptScene {
+                scene,
+                out_dir,
+                auto_close_ms,
+            }
+        }
+        "--verify-ocr" => {
+            let Some(img_arg) = args.get(1).filter(|s| !s.starts_with('-')) else {
+                return CliMode::UsageError(
+                    "用法错误: --verify-ocr 需要提供待识别的图片文件路径".into(),
+                );
+            };
+            let image_path = PathBuf::from(img_arg);
+            let mut engine = None;
+            let mut out_json = None;
+            let mut j = 2;
+            while j < args.len() {
+                match args[j].as_str() {
+                    "--engine" => {
+                        let Some(v) = args.get(j + 1) else {
+                            return CliMode::UsageError(
+                                "--engine 缺少引擎名（可选: system | rapidocr | vlm）".into(),
+                            );
+                        };
                         engine = match v.to_lowercase().as_str() {
                             "system" => Some(OcrEngineKind::System),
                             "rapidocr" => Some(OcrEngineKind::RapidOcr),
                             "vlm" => Some(OcrEngineKind::VisionLlm),
-                            _ => None,
+                            _ => {
+                                return CliMode::UsageError(format!(
+                                    "不支持的 OCR 引擎 '{v}'（可选: system | rapidocr | vlm）"
+                                ));
+                            }
                         };
                         j += 2;
-                    } else if args[j] == "--out"
-                        && let Some(v) = args.get(j + 1)
-                    {
+                    }
+                    "--out" => {
+                        let Some(v) = args.get(j + 1) else {
+                            return CliMode::UsageError("--out 缺少输出 JSON 路径".into());
+                        };
                         out_json = Some(PathBuf::from(v));
                         j += 2;
-                    } else {
-                        j += 1;
+                    }
+                    other => {
+                        return CliMode::UsageError(format!("未知参数: {other}"));
                     }
                 }
-                return CliMode::VerifyOcr {
-                    image_path,
-                    engine,
-                    out_json,
-                };
             }
-            _ => i += 1,
+            CliMode::VerifyOcr {
+                image_path,
+                engine,
+                out_json,
+            }
         }
+        other => CliMode::UsageError(format!(
+            "未知命令行参数: {other}（使用 --help 查看可用选项）"
+        )),
     }
-    CliMode::Normal
 }
 
 #[derive(Serialize)]
@@ -203,6 +255,7 @@ pub fn run_verify_ocr_cli(
         height: h,
         origin_x: 0,
         origin_y: 0,
+        scale_factor: 1.0,
         bgra: Arc::new(bgra),
         capture_elapsed: Duration::ZERO,
     };
@@ -240,6 +293,40 @@ pub fn run_verify_ocr_cli(
 /// Deterministic rich offline fixtures so UI acceptance never flakes on network latency.
 pub fn scene_main_fixtures(scene: AcceptScene) -> (String, Vec<EngineResult>, bool) {
     match scene {
+        AcceptScene::MainStates => (
+            "Continuous spring physics keep UI motion crisp and interruptible.".into(),
+            vec![
+                EngineResult {
+                    id: "fixture-llm".into(),
+                    name: "AI 大模型翻译".into(),
+                    tag: "LLM",
+                    accent_hue: 0.72,
+                    collapsed: false,
+                    is_loading: true,
+                    latency_ms: 0,
+                    body: String::new(),
+                    error: None,
+                    phonetic: None,
+                    dict_entries: vec![],
+                    example: None,
+                },
+                EngineResult {
+                    id: "fixture-bing-collapsed".into(),
+                    name: "微软必应翻译（免费）".into(),
+                    tag: "BING",
+                    accent_hue: 0.56,
+                    collapsed: true,
+                    is_loading: false,
+                    latency_ms: 162,
+                    body: "连续弹簧物理让界面动效保持利落且随时可打断。".into(),
+                    error: None,
+                    phonetic: None,
+                    dict_entries: vec![],
+                    example: None,
+                },
+            ],
+            true,
+        ),
         AcceptScene::MainLight => (
             "serendipity".into(),
             vec![

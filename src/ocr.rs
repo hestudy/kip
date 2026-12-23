@@ -200,43 +200,56 @@ impl OcrManager {
             let mut file = fs::File::create(&tmp_path)
                 .with_context(|| format!("无法创建临时文件 {}", tmp_path.display()))?;
 
-            let mut reader = resp.into_body().into_reader();
-            let mut buf = [0u8; 32 * 1024];
             let mut written: u64 = 0;
-            let mut last_report = Instant::now();
+            let stream_res: Result<()> = (|| {
+                let mut reader = resp.into_body().into_reader();
+                let mut buf = [0u8; 32 * 1024];
+                let mut last_report = Instant::now();
 
-            on_progress(DownloadProgress {
-                file_index: idx + 1,
-                total_files,
-                filename: asset.filename.to_string(),
-                bytes_done: 0,
-                bytes_total: content_len,
-            });
+                on_progress(DownloadProgress {
+                    file_index: idx + 1,
+                    total_files,
+                    filename: asset.filename.to_string(),
+                    bytes_done: 0,
+                    bytes_total: content_len,
+                });
 
-            loop {
-                let n = reader
-                    .read(&mut buf)
-                    .with_context(|| format!("读取 {} 数据流失败", asset.filename))?;
-                if n == 0 {
-                    break;
+                loop {
+                    let n = reader
+                        .read(&mut buf)
+                        .with_context(|| format!("读取 {} 数据流失败", asset.filename))?;
+                    if n == 0 {
+                        break;
+                    }
+                    file.write_all(&buf[..n])?;
+                    written += n as u64;
+                    if last_report.elapsed() >= Duration::from_millis(120) {
+                        last_report = Instant::now();
+                        on_progress(DownloadProgress {
+                            file_index: idx + 1,
+                            total_files,
+                            filename: asset.filename.to_string(),
+                            bytes_done: written,
+                            bytes_total: content_len,
+                        });
+                    }
                 }
-                file.write_all(&buf[..n])?;
-                written += n as u64;
-                if last_report.elapsed() >= Duration::from_millis(120) {
-                    last_report = Instant::now();
-                    on_progress(DownloadProgress {
-                        file_index: idx + 1,
-                        total_files,
-                        filename: asset.filename.to_string(),
-                        bytes_done: written,
-                        bytes_total: content_len,
-                    });
-                }
-            }
-            file.flush()?;
+                file.flush()?;
+                Ok(())
+            })();
             drop(file);
+            if let Err(err) = stream_res {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
 
+            if target.exists() {
+                let _ = fs::remove_file(&target);
+            }
             fs::rename(&tmp_path, &target)
+                .inspect_err(|_| {
+                    let _ = fs::remove_file(&tmp_path);
+                })
                 .with_context(|| format!("保存模型文件失败 {}", target.display()))?;
 
             on_progress(DownloadProgress {

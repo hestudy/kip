@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 
 use gpui::{
-    AnyElement, App, Context, CursorStyle, Entity, FocusHandle, Focusable, FontWeight,
-    KeyDownEvent, MouseButton, SharedString, Window, WindowControlArea, div, prelude::*, px, rgba,
-    transparent_black,
+    AnimationExt, AnyElement, App, BoxShadow, Context, CursorStyle, ElementId, Entity, FocusHandle,
+    Focusable, FontWeight, KeyDownEvent, MouseButton, ScrollHandle, SharedString, SpringAnimation,
+    Window, WindowControlArea, div, point, prelude::*, px, rgba, transparent_black,
 };
 
 use crate::config::{
@@ -15,6 +15,10 @@ use crate::ocr::{DownloadProgress, OCR_MODEL_OPTIONS, OcrManager};
 use crate::platform;
 use crate::theme::{KipPalette, ThemeMode};
 use crate::translator;
+use crate::ui::icons::{IconKind, icon};
+use crate::ui::motion::{
+    SPRING_SNAPPY, kip_tooltip, pulse_animation, spring_switch, spring_switch_compact,
+};
 use crate::ui::text_input::{KipTextInput, TextInputEvent};
 use crate::updater::{
     CURRENT_VERSION, UpdateManager, UpdateState, format_bytes, format_relative_checked,
@@ -87,6 +91,8 @@ pub struct SettingsWindow {
     conflict_reports: HashMap<HotkeyAction, ConflictReport>,
     pending_conflict: Option<PendingConflict>,
     save_notice: String,
+    general_notice: Option<String>,
+    scroll_handle: ScrollHandle,
 }
 
 impl SettingsWindow {
@@ -156,6 +162,8 @@ impl SettingsWindow {
             .detach();
         }
 
+        let mut initial = initial;
+        initial.launch_at_login = platform::is_launch_at_login_enabled();
         let conflict_reports = hotkeys.analyze_all(&initial.hotkeys);
         let initial_update_state = updater.state();
         let update_rx = updater.subscribe();
@@ -204,7 +212,9 @@ impl SettingsWindow {
             recording_action: None,
             conflict_reports,
             pending_conflict: None,
-            save_notice: "配置自动保存".into(),
+            save_notice: "已自动保存".into(),
+            general_notice: None,
+            scroll_handle: ScrollHandle::new(),
         };
         this.load_selected_service_into_inputs(window, cx);
         if auto_check_now {
@@ -213,13 +223,29 @@ impl SettingsWindow {
         this
     }
 
+    pub fn sync_external_config(&mut self, cfg: KipConfig, cx: &mut Context<Self>) {
+        self.config.dark_mode = cfg.dark_mode;
+        self.config.smart_join_lines = cfg.smart_join_lines;
+        self.config.window_bounds = cfg.window_bounds;
+        self.config.update.skipped_version = cfg.update.skipped_version;
+        self.config.update.last_checked_epoch = cfg.update.last_checked_epoch;
+        let mode = self.config.theme_mode();
+        for inp in self.all_service_inputs() {
+            inp.update(cx, |i, cx| i.set_theme_mode(mode, cx));
+        }
+        cx.notify();
+    }
+
     pub fn focus_tab(
         &mut self,
         tab: SettingsTab,
         trigger_update_check: bool,
         cx: &mut Context<Self>,
     ) {
-        self.tab = tab;
+        if self.tab != tab {
+            self.tab = tab;
+            self.scroll_handle.set_offset(point(px(0.0), px(0.0)));
+        }
         self.recording_action = None;
         if trigger_update_check {
             self.trigger_update_check(cx);
@@ -566,7 +592,7 @@ impl SettingsWindow {
 
     fn persist_and_broadcast(&mut self, cx: &mut Context<Self>) {
         match self.config.save() {
-            Ok(_) => self.save_notice = "✓ 已自动保存".into(),
+            Ok(_) => self.save_notice = "已自动保存".into(),
             Err(err) => self.save_notice = format!("保存失败: {err}"),
         }
         (self.on_config_changed)(self.config.clone(), cx);
@@ -699,18 +725,27 @@ impl SettingsWindow {
 
     fn render_sidebar(&self, p: &KipPalette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let conflicts = self.conflict_count();
+        let active_tab_idx: f32 = match self.tab {
+            SettingsTab::Translation => 0.0,
+            SettingsTab::Ocr => 1.0,
+            SettingsTab::Hotkeys => 2.0,
+            SettingsTab::General => 3.0,
+        };
+        let accent_rail = p.accent;
         let tab_item = |id: &'static str,
                         label: &'static str,
+                        ic: IconKind,
                         target: SettingsTab,
-                        badge: Option<String>,
+                        badge: Option<(String, bool)>,
                         cx: &mut Context<Self>| {
             let active = self.tab == target;
             div()
                 .id(id)
                 .w_full()
-                .px(px(10.0))
-                .py(px(8.0))
-                .rounded(px(8.0))
+                .h(px(35.0))
+                .pl(px(14.0))
+                .pr(px(9.5))
+                .rounded(px(8.5))
                 .bg(if active {
                     p.accent_soft
                 } else {
@@ -725,34 +760,69 @@ impl SettingsWindow {
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap(px(6.0))
                 .cursor(CursorStyle::PointingHand)
                 .hover(|s| if active { s } else { s.bg(p.surface_hover) })
+                .active(|s| s.bg(p.surface_active))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.tab = target;
+                    if this.tab != target {
+                        this.tab = target;
+                        this.scroll_handle.set_offset(point(px(0.0), px(0.0)));
+                    }
                     this.recording_action = None;
                     cx.notify();
                 }))
                 .child(
                     div()
-                        .text_size(px(13.0))
-                        .font_weight(if active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(if active { p.accent } else { p.text_primary })
-                        .child(label),
+                        .flex()
+                        .items_center()
+                        .gap(px(8.5))
+                        .child(icon(
+                            ic,
+                            14.0,
+                            if active {
+                                p.accent_text
+                            } else {
+                                p.text_secondary
+                            },
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(if active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if active {
+                                    p.accent_text
+                                } else {
+                                    p.text_primary
+                                })
+                                .child(label),
+                        ),
                 )
-                .when_some(badge, |el, b| {
+                .when_some(badge, |el, (b, is_danger)| {
                     el.child(
                         div()
                             .px(px(6.0))
                             .py(px(1.0))
                             .rounded(px(999.0))
-                            .bg(rgba(0xef444428))
-                            .text_size(px(10.5))
+                            .bg(if is_danger {
+                                p.danger_soft
+                            } else {
+                                p.accent_soft
+                            })
+                            .border_1()
+                            .border_color(if is_danger {
+                                p.danger_border
+                            } else {
+                                p.accent_border
+                            })
+                            .font_family("Consolas")
+                            .text_size(px(10.0))
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgba(0xf87171ff))
+                            .text_color(if is_danger { p.danger } else { p.accent_text })
                             .child(b),
                     )
                 })
@@ -761,16 +831,25 @@ impl SettingsWindow {
         let t1 = tab_item(
             "tab-translation",
             "翻译引擎",
+            IconKind::Globe,
             SettingsTab::Translation,
             None,
             cx,
         );
-        let t_ocr = tab_item("tab-ocr", "OCR 引擎", SettingsTab::Ocr, None, cx);
+        let t_ocr = tab_item(
+            "tab-ocr",
+            "OCR 引擎",
+            IconKind::Scan,
+            SettingsTab::Ocr,
+            None,
+            cx,
+        );
         let t2 = tab_item(
             "tab-hotkeys",
             "快捷键",
+            IconKind::Keyboard,
             SettingsTab::Hotkeys,
-            (conflicts > 0).then(|| format!("{conflicts}")),
+            (conflicts > 0).then(|| (format!("{conflicts}"), true)),
             cx,
         );
         let has_update_badge = self
@@ -779,19 +858,20 @@ impl SettingsWindow {
         let t3 = tab_item(
             "tab-general",
             "通用与外观",
+            IconKind::Sliders,
             SettingsTab::General,
-            has_update_badge.then(|| "新".into()),
+            has_update_badge.then(|| ("新".into(), false)),
             cx,
         );
 
         div()
-            .w(px(156.0))
+            .w(px(168.0))
             .flex_none()
             .h_full()
             .bg(p.header_bg)
             .border_r_1()
             .border_color(p.divider)
-            .p(px(12.0))
+            .p(px(11.0))
             .flex()
             .flex_col()
             .justify_between()
@@ -799,30 +879,82 @@ impl SettingsWindow {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(5.0))
+                    .gap(px(4.0))
                     .child(
                         div()
-                            .px(px(8.0))
-                            .pb(px(8.0))
-                            .text_size(px(11.0))
+                            .px(px(10.0))
+                            .pb(px(6.0))
+                            .text_size(px(10.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_muted)
                             .child("偏好设置"),
                     )
-                    .child(t1)
-                    .child(t_ocr)
-                    .child(t2)
-                    .child(t3),
+                    // Nav stack with continuous spring-gliding active accent indicator rail
+                    .child(
+                        div()
+                            .relative()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(t1)
+                            .child(t_ocr)
+                            .child(t2)
+                            .child(t3)
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(5.5))
+                                    .w(px(3.0))
+                                    .h(px(15.0))
+                                    .rounded(px(999.0))
+                                    .bg(accent_rail)
+                                    .with_spring(
+                                        "sidebar-active-rail",
+                                        SpringAnimation::new(SPRING_SNAPPY).to(active_tab_idx),
+                                        |rail, idx| rail.top(px(10.0 + idx * 39.0)),
+                                    ),
+                            ),
+                    ),
             )
             .child(
                 div()
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .rounded(px(7.0))
-                    .bg(p.pill_bg)
-                    .text_size(px(11.0))
-                    .text_color(p.text_muted)
-                    .child(self.save_notice.clone()),
+                    .px(px(9.0))
+                    .py(px(7.0))
+                    .rounded(px(8.5))
+                    .bg(p.surface_recessed)
+                    .border_1()
+                    .border_color(p.divider)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.5))
+                            .child(
+                                div()
+                                    .w(px(6.0))
+                                    .h(px(6.0))
+                                    .flex_none()
+                                    .rounded(px(999.0))
+                                    .bg(p.success),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(p.text_muted)
+                                    .child(self.save_notice.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .font_family("Consolas")
+                            .text_size(px(9.5))
+                            .text_color(p.text_muted)
+                            .child(format!("v{CURRENT_VERSION}")),
+                    ),
             )
     }
 
@@ -831,27 +963,43 @@ impl SettingsWindow {
         label: &'static str,
         input: Entity<KipTextInput>,
         p: &KipPalette,
+        window: &Window,
+        cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
+        let focused = input.focus_handle(cx).is_focused(window);
         div()
             .flex()
             .flex_col()
-            .gap(px(4.5))
+            .gap(px(5.0))
             .child(
                 div()
                     .text_size(px(11.5))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(p.text_secondary)
+                    .text_color(if focused {
+                        p.accent_text
+                    } else {
+                        p.text_secondary
+                    })
                     .child(label),
             )
             .child(
                 div()
                     .w_full()
                     .px(px(10.0))
-                    .py(px(3.0))
-                    .rounded(px(8.0))
-                    .bg(p.window_bg)
+                    .py(px(4.0))
+                    .rounded(px(8.5))
+                    .bg(p.surface_recessed)
                     .border_1()
-                    .border_color(p.surface_border)
+                    .border_color(if focused {
+                        p.accent_border
+                    } else {
+                        p.surface_border
+                    })
+                    .shadow(if focused {
+                        p.focus_ring_shadows()
+                    } else {
+                        p.recessed_shadows()
+                    })
                     .child(input),
             )
     }
@@ -859,30 +1007,18 @@ impl SettingsWindow {
     #[allow(clippy::too_many_arguments)]
     fn render_toggle_pill(
         &self,
-        id: &'static str,
+        id: impl Into<ElementId>,
         enabled: bool,
-        on_label: &'static str,
-        off_label: &'static str,
+        _on_label: &'static str,
+        _off_label: &'static str,
         p: &KipPalette,
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        div()
-            .id(id)
-            .px(px(10.0))
-            .py(px(4.0))
-            .rounded(px(999.0))
-            .bg(if enabled { p.success_soft } else { p.pill_bg })
-            .border_1()
-            .border_color(if enabled { p.success } else { p.surface_border })
-            .text_size(px(11.5))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(if enabled { p.success } else { p.text_muted })
-            .cursor(CursorStyle::PointingHand)
-            .hover(|s| s.opacity(0.88))
-            .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
-            .child(if enabled { on_label } else { off_label })
-            .into_any_element()
+        let entity = cx.entity().downgrade();
+        spring_switch(id, enabled, p, move |window, cx| {
+            let _ = entity.update(cx, |this, cx| on_click(this, window, cx));
+        })
     }
 
     fn render_test_banner(
@@ -895,19 +1031,23 @@ impl SettingsWindow {
             TestStatus::Testing => Some(
                 div()
                     .px(px(10.0))
-                    .py(px(6.0))
-                    .rounded(px(7.0))
+                    .py(px(6.5))
+                    .rounded(px(8.0))
                     .bg(p.accent_soft)
+                    .border_1()
+                    .border_color(p.accent_border)
                     .text_size(px(11.5))
-                    .text_color(p.accent)
+                    .text_color(p.accent_text)
                     .child("正在请求接口测试连通性…"),
             ),
             TestStatus::Ok(msg) => Some(
                 div()
                     .px(px(10.0))
-                    .py(px(6.0))
-                    .rounded(px(7.0))
+                    .py(px(6.5))
+                    .rounded(px(8.0))
                     .bg(p.success_soft)
+                    .border_1()
+                    .border_color(p.success_border)
                     .text_size(px(11.5))
                     .text_color(p.success)
                     .child(format!("✓ {msg}")),
@@ -915,11 +1055,13 @@ impl SettingsWindow {
             TestStatus::Err(msg) => Some(
                 div()
                     .px(px(10.0))
-                    .py(px(6.0))
-                    .rounded(px(7.0))
-                    .bg(rgba(0xef444422))
+                    .py(px(6.5))
+                    .rounded(px(8.0))
+                    .bg(p.danger_soft)
+                    .border_1()
+                    .border_color(p.danger_border)
                     .text_size(px(11.5))
-                    .text_color(rgba(0xf87171ff))
+                    .text_color(p.danger)
                     .child(format!("✕ {msg}")),
             ),
         }
@@ -928,72 +1070,79 @@ impl SettingsWindow {
     fn render_translation_tab(
         &self,
         p: &KipPalette,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let mode = self.config.theme_mode();
         let services = &self.config.translation.services;
         let total = services.len();
 
-        // Quick "+ 添加服务" chips
+        // Compact single-row "+ 添加服务" chips (fits all 6 on one clean row!)
         let add_chip = |id: &'static str,
                         label: &'static str,
                         maker: fn() -> TranslationServiceConfig,
                         cx: &mut Context<Self>| {
             div()
                 .id(id)
-                .px(px(8.5))
-                .py(px(4.0))
-                .rounded(px(7.0))
-                .bg(p.pill_bg)
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .px(px(8.0))
+                .py(px(4.5))
+                .rounded(px(7.5))
+                .bg(p.surface_recessed)
                 .border_1()
                 .border_color(p.surface_border)
-                .text_size(px(11.5))
-                .text_color(p.text_primary)
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.text_secondary)
                 .cursor(CursorStyle::PointingHand)
                 .hover(|s| {
                     s.bg(p.accent_soft)
                         .border_color(p.accent_border)
-                        .text_color(p.accent)
+                        .text_color(p.accent_text)
                 })
+                .active(|s| s.opacity(0.78))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.add_service(maker(), window, cx);
                 }))
+                .child(icon(IconKind::Plus, 11.0, p.accent_text))
                 .child(label)
         };
 
         let a1 = add_chip(
             "add-youdao",
-            "+ 有道词典(免Key)",
+            "有道词典",
             TranslationServiceConfig::new_youdao_dict,
             cx,
         );
         let a2 = add_chip(
             "add-bing",
-            "+ 必应翻译(免Key)",
+            "必应翻译",
             TranslationServiceConfig::new_bing_free,
             cx,
         );
         let a3 = add_chip(
             "add-google",
-            "+ Google(免Key)",
+            "Google",
             TranslationServiceConfig::new_google_free,
             cx,
         );
         let a4 = add_chip(
             "add-llm",
-            "+ AI 大模型",
+            "AI 大模型",
             TranslationServiceConfig::new_openai_compat,
             cx,
         );
         let a5 = add_chip(
             "add-deepl",
-            "+ DeepL",
+            "DeepL",
             TranslationServiceConfig::new_deepl,
             cx,
         );
         let a6 = add_chip(
             "add-http",
-            "+ 自定义 HTTP",
+            "自定义 HTTP",
             TranslationServiceConfig::new_custom_http,
             cx,
         );
@@ -1002,8 +1151,11 @@ impl SettingsWindow {
         let mut service_rows = Vec::new();
         for (idx, svc) in services.iter().enumerate() {
             let selected = idx == self.selected_service_idx;
-            let badge_bg = p.badge_bg(svc.kind.accent_hue());
-            let badge_fg = p.badge_fg(svc.kind.accent_hue(), mode);
+            let hue = svc.kind.accent_hue();
+            let badge_bg = p.badge_bg(hue);
+            let badge_border = p.badge_border(hue);
+            let badge_fg = p.badge_fg(hue, mode);
+            let stripe_color = p.accent_stripe(hue);
             let enabled = svc.enabled;
             let ready = svc.is_ready();
             let free = svc.kind.is_free_builtin();
@@ -1014,6 +1166,29 @@ impl SettingsWindow {
             } else {
                 "待填 Key"
             };
+            let entity_for_sw = cx.entity().downgrade();
+            let svc_id = svc.id.clone();
+            let can_up = idx > 0;
+            let can_dn = idx + 1 < total;
+            let row_switch = spring_switch_compact(
+                SharedString::from(format!("svc-en-{svc_id}")),
+                enabled,
+                p,
+                move |_, cx| {
+                    let _ = entity_for_sw.update(cx, |this, cx| {
+                        if let Some(s) = this
+                            .config
+                            .translation
+                            .services
+                            .iter_mut()
+                            .find(|item| item.id == svc_id)
+                        {
+                            s.enabled = !s.enabled;
+                            this.persist_and_broadcast(cx);
+                        }
+                    });
+                },
+            );
 
             service_rows.push(
                 div()
@@ -1021,10 +1196,14 @@ impl SettingsWindow {
                     .min_w_0()
                     .px(px(10.0))
                     .py(px(7.5))
-                    .rounded(px(8.5))
-                    .bg(if selected { p.accent_soft } else { p.window_bg })
+                    .rounded(px(9.0))
+                    .bg(if selected {
+                        p.accent_soft
+                    } else {
+                        p.surface_recessed
+                    })
                     .border_1()
-                    .border_color(if selected { p.accent } else { p.surface_border })
+                    .border_color(if selected { p.accent_border } else { p.divider })
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1036,11 +1215,19 @@ impl SettingsWindow {
                             .min_w_0()
                             .flex()
                             .items_center()
-                            .gap(px(7.0))
+                            .gap(px(7.5))
                             .cursor(CursorStyle::PointingHand)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.select_service(idx, window, cx);
                             }))
+                            .child(
+                                div()
+                                    .w(px(3.0))
+                                    .h(px(15.0))
+                                    .flex_none()
+                                    .rounded(px(999.0))
+                                    .bg(if enabled { stripe_color } else { p.text_muted }),
+                            )
                             .child(
                                 div()
                                     .flex_none()
@@ -1048,13 +1235,17 @@ impl SettingsWindow {
                                     .py(px(1.5))
                                     .rounded(px(5.0))
                                     .bg(badge_bg)
-                                    .text_size(px(10.0))
+                                    .border_1()
+                                    .border_color(badge_border)
+                                    .font_family("Consolas")
+                                    .text_size(px(9.5))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(badge_fg)
                                     .child(svc.kind.tag()),
                             )
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(12.5))
                                     .font_weight(if selected {
                                         FontWeight::SEMIBOLD
@@ -1071,9 +1262,9 @@ impl SettingsWindow {
                             .child(
                                 div()
                                     .flex_none()
-                                    .px(px(5.5))
-                                    .py(px(1.0))
-                                    .rounded(px(4.5))
+                                    .px(px(6.0))
+                                    .py(px(1.5))
+                                    .rounded(px(5.0))
                                     .bg(p.pill_bg)
                                     .text_size(px(10.0))
                                     .text_color(p.text_muted)
@@ -1082,9 +1273,22 @@ impl SettingsWindow {
                             .child(
                                 div()
                                     .flex_none()
-                                    .text_size(px(10.5))
-                                    .text_color(if ready { p.success } else { p.warning })
-                                    .child(status_txt),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.5))
+                                    .child(
+                                        div()
+                                            .w(px(5.5))
+                                            .h(px(5.5))
+                                            .rounded(px(999.0))
+                                            .bg(if ready { p.success } else { p.warning }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(if ready { p.success } else { p.warning })
+                                            .child(status_txt),
+                                    ),
                             ),
                     )
                     .child(
@@ -1092,82 +1296,77 @@ impl SettingsWindow {
                             .flex_none()
                             .flex()
                             .items_center()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("svc-en-{idx}")))
-                                    .px(px(7.5))
-                                    .py(px(2.5))
-                                    .rounded(px(999.0))
-                                    .bg(if enabled { p.success_soft } else { p.pill_bg })
-                                    .text_size(px(10.5))
-                                    .text_color(if enabled { p.success } else { p.text_muted })
-                                    .cursor(CursorStyle::PointingHand)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(s) =
-                                            this.config.translation.services.get_mut(idx)
-                                        {
-                                            s.enabled = !s.enabled;
-                                            this.persist_and_broadcast(cx);
-                                        }
-                                    }))
-                                    .child(if enabled { "开" } else { "关" }),
-                            )
+                            .gap(px(4.5))
+                            .child(row_switch)
                             .child(
                                 div()
                                     .id(SharedString::from(format!("svc-up-{idx}")))
-                                    .px(px(5.5))
-                                    .py(px(2.5))
-                                    .rounded(px(5.0))
+                                    .w(px(22.0))
+                                    .h(px(22.0))
+                                    .rounded(px(6.0))
                                     .bg(p.pill_bg)
-                                    .text_size(px(11.0))
-                                    .text_color(if idx > 0 {
-                                        p.text_secondary
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .opacity(if can_up { 1.0 } else { 0.32 })
+                                    .cursor(if can_up {
+                                        CursorStyle::PointingHand
                                     } else {
-                                        p.text_muted
+                                        CursorStyle::Arrow
                                     })
-                                    .opacity(if idx > 0 { 1.0 } else { 0.4 })
-                                    .cursor(CursorStyle::PointingHand)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.move_service(idx, -1, window, cx);
-                                    }))
-                                    .child("↑"),
+                                    .when(can_up, |el| {
+                                        el.hover(|s| s.bg(p.surface_hover))
+                                            .active(|s| s.bg(p.surface_active))
+                                            .tooltip(kip_tooltip("上移顺序", mode))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.move_service(idx, -1, window, cx);
+                                            }))
+                                    })
+                                    .child(icon(IconKind::ArrowUp, 11.5, p.text_secondary)),
                             )
                             .child(
                                 div()
                                     .id(SharedString::from(format!("svc-dn-{idx}")))
-                                    .px(px(5.5))
-                                    .py(px(2.5))
-                                    .rounded(px(5.0))
+                                    .w(px(22.0))
+                                    .h(px(22.0))
+                                    .rounded(px(6.0))
                                     .bg(p.pill_bg)
-                                    .text_size(px(11.0))
-                                    .text_color(if idx + 1 < total {
-                                        p.text_secondary
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .opacity(if can_dn { 1.0 } else { 0.32 })
+                                    .cursor(if can_dn {
+                                        CursorStyle::PointingHand
                                     } else {
-                                        p.text_muted
+                                        CursorStyle::Arrow
                                     })
-                                    .opacity(if idx + 1 < total { 1.0 } else { 0.4 })
-                                    .cursor(CursorStyle::PointingHand)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.move_service(idx, 1, window, cx);
-                                    }))
-                                    .child("↓"),
+                                    .when(can_dn, |el| {
+                                        el.hover(|s| s.bg(p.surface_hover))
+                                            .active(|s| s.bg(p.surface_active))
+                                            .tooltip(kip_tooltip("下移顺序", mode))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.move_service(idx, 1, window, cx);
+                                            }))
+                                    })
+                                    .child(icon(IconKind::ArrowDown, 11.5, p.text_secondary)),
                             )
                             .child(
                                 div()
                                     .id(SharedString::from(format!("svc-del-{idx}")))
-                                    .px(px(6.0))
-                                    .py(px(2.5))
-                                    .rounded(px(5.0))
+                                    .w(px(22.0))
+                                    .h(px(22.0))
+                                    .rounded(px(6.0))
                                     .bg(p.pill_bg)
-                                    .text_size(px(10.5))
-                                    .text_color(p.text_muted)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .cursor(CursorStyle::PointingHand)
-                                    .hover(|s| s.bg(rgba(0xef444424)).text_color(rgba(0xf87171ff)))
+                                    .hover(|s| s.bg(p.danger_soft))
+                                    .tooltip(kip_tooltip("删除此服务", mode))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.delete_service(idx, window, cx);
                                     }))
-                                    .child("删"),
+                                    .child(icon(IconKind::Trash, 11.5, p.text_muted)),
                             ),
                     ),
             );
@@ -1184,19 +1383,25 @@ impl SettingsWindow {
                 scope_chips.push(
                     div()
                         .id(SharedString::from(format!("scope-{}-{:?}", sel_idx, sc)))
-                        .px(px(8.5))
-                        .py(px(3.5))
-                        .rounded(px(7.0))
-                        .bg(if active { p.accent_soft } else { p.pill_bg })
+                        .px(px(9.0))
+                        .py(px(4.0))
+                        .rounded(px(6.5))
+                        .bg(if active { p.surface_bg } else { transparent_black() })
                         .border_1()
                         .border_color(if active {
-                            p.accent_border
+                            p.surface_border_strong
                         } else {
                             transparent_black()
                         })
                         .text_size(px(11.5))
-                        .text_color(if active { p.accent } else { p.text_secondary })
+                        .font_weight(if active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if active { p.accent_text } else { p.text_secondary })
                         .cursor(CursorStyle::PointingHand)
+                        .hover(|s| if active { s } else { s.text_color(p.text_primary) })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(s) = this.config.translation.services.get_mut(sel_idx) {
                                 s.scope = sc;
@@ -1208,7 +1413,7 @@ impl SettingsWindow {
             }
 
             let collapse_toggle = self.render_toggle_pill(
-                "toggle-svc-collapse",
+                SharedString::from(format!("toggle-svc-collapse-{}", svc.id)),
                 svc.collapsed_by_default,
                 "默认折叠",
                 "默认展开",
@@ -1225,10 +1430,11 @@ impl SettingsWindow {
             let mut panel = div()
                 .w_full()
                 .min_w_0()
-                .rounded(px(11.0))
-                .bg(p.surface_bg)
+                .rounded(px(12.0))
+                .bg(p.card_bg())
                 .border_1()
                 .border_color(p.surface_border)
+                .shadow(p.card_shadows())
                 .p(px(14.0))
                 .flex()
                 .flex_col()
@@ -1257,38 +1463,70 @@ impl SettingsWindow {
                                     div()
                                         .text_size(px(11.0))
                                         .text_color(p.text_muted)
-                                        .child("修改自动保存并同步到主窗卡片"),
+                                        .child("修改实时保存并同步至主窗口翻译卡片"),
                                 ),
                         )
-                        .child(collapse_toggle),
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap(px(7.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(p.text_secondary)
+                                        .child("默认折叠"),
+                                )
+                                .child(collapse_toggle),
+                        ),
                 )
-                .child(self.render_field_box("显示名称", self.svc_name_input.clone(), p))
+                .child(self.render_field_box(
+                    "显示名称",
+                    self.svc_name_input.clone(),
+                    p,
+                    window,
+                    cx,
+                ))
                 .child(
                     div()
                         .flex()
                         .flex_wrap()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(8.0))
                         .child(
                             div()
                                 .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(p.text_secondary)
-                                .child("触发范围："),
+                                .child("触发范围"),
                         )
-                        .children(scope_chips),
+                        .child(
+                            div()
+                                .p(px(2.5))
+                                .rounded(px(8.5))
+                                .bg(p.surface_recessed)
+                                .border_1()
+                                .border_color(p.divider)
+                                .flex()
+                                .items_center()
+                                .gap(px(2.0))
+                                .children(scope_chips),
+                        ),
                 );
 
             match &svc.kind {
                 ServiceKind::YoudaoDict => {
                     panel = panel.child(
                         div()
-                            .px(px(10.0))
-                            .py(px(8.0))
-                            .rounded(px(8.0))
-                            .bg(p.window_bg)
+                            .px(px(10.5))
+                            .py(px(8.5))
+                            .rounded(px(8.5))
+                            .bg(p.surface_recessed)
                             .border_1()
-                            .border_color(p.surface_border)
+                            .border_color(p.divider)
                             .text_size(px(11.5))
+                            .line_height(px(18.0))
                             .text_color(p.text_secondary)
                             .child("内置免 Key 免费查词（国内直连）：输入单词或短语时自动展示美/英音标、词性释义与双语例句；建议范围保持「仅单词/短语」。"),
                     );
@@ -1296,13 +1534,14 @@ impl SettingsWindow {
                 ServiceKind::BingFree => {
                     panel = panel.child(
                         div()
-                            .px(px(10.0))
-                            .py(px(8.0))
-                            .rounded(px(8.0))
-                            .bg(p.window_bg)
+                            .px(px(10.5))
+                            .py(px(8.5))
+                            .rounded(px(8.5))
+                            .bg(p.surface_recessed)
                             .border_1()
-                            .border_color(p.surface_border)
+                            .border_color(p.divider)
                             .text_size(px(11.5))
+                            .line_height(px(18.0))
                             .text_color(p.text_secondary)
                             .child("内置免 Key 微软必应翻译（国内直连、无需代理）：自动缓存会话令牌，中英日韩互译速度快且稳定。"),
                     );
@@ -1310,13 +1549,14 @@ impl SettingsWindow {
                 ServiceKind::GoogleFree => {
                     panel = panel.child(
                         div()
-                            .px(px(10.0))
-                            .py(px(8.0))
-                            .rounded(px(8.0))
-                            .bg(p.window_bg)
+                            .px(px(10.5))
+                            .py(px(8.5))
+                            .rounded(px(8.5))
+                            .bg(p.surface_recessed)
                             .border_1()
-                            .border_color(p.surface_border)
+                            .border_color(p.divider)
                             .text_size(px(11.5))
+                            .line_height(px(18.0))
                             .text_color(p.text_secondary)
                             .child("内置免 Key Google 翻译（支持 100+ 语种）：自动继承 Windows 系统代理（如 Clash/V2Ray），开代理即可秒连。"),
                     );
@@ -1342,8 +1582,9 @@ impl SettingsWindow {
                                     transparent_black()
                                 })
                                 .text_size(px(11.5))
-                                .text_color(if is_p { p.accent } else { p.text_secondary })
+                                .text_color(if is_p { p.accent_text } else { p.text_secondary })
                                 .cursor(CursorStyle::PointingHand)
+                                .hover(|s| s.bg(p.surface_hover))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.apply_llm_preset_to_selected(pl, pu, pm, window, cx);
                                 }))
@@ -1351,6 +1592,7 @@ impl SettingsWindow {
                         );
                     }
 
+                    let key_focused = self.svc_key_input.focus_handle(cx).is_focused(window);
                     panel = panel
                         .child(
                             div()
@@ -1366,12 +1608,18 @@ impl SettingsWindow {
                                 )
                                 .children(preset_chips),
                         )
-                        .child(self.render_field_box("Base URL", self.svc_url_input.clone(), p))
+                        .child(self.render_field_box(
+                            "Base URL",
+                            self.svc_url_input.clone(),
+                            p,
+                            window,
+                            cx,
+                        ))
                         .child(
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(px(4.5))
+                                .gap(px(5.0))
                                 .child(
                                     div()
                                         .flex()
@@ -1381,14 +1629,21 @@ impl SettingsWindow {
                                             div()
                                                 .text_size(px(11.5))
                                                 .font_weight(FontWeight::MEDIUM)
-                                                .text_color(p.text_secondary)
+                                                .text_color(if key_focused {
+                                                    p.accent_text
+                                                } else {
+                                                    p.text_secondary
+                                                })
                                                 .child("API Key"),
                                         )
                                         .child(
                                             div()
                                                 .id("toggle-secret-llm")
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
                                                 .text_size(px(11.0))
-                                                .text_color(p.accent)
+                                                .text_color(p.accent_text)
                                                 .cursor(CursorStyle::PointingHand)
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.show_secret_key = !this.show_secret_key;
@@ -1398,6 +1653,15 @@ impl SettingsWindow {
                                                     });
                                                     cx.notify();
                                                 }))
+                                                .child(icon(
+                                                    if show_secret {
+                                                        IconKind::EyeOff
+                                                    } else {
+                                                        IconKind::Eye
+                                                    },
+                                                    12.0,
+                                                    p.accent_text,
+                                                ))
                                                 .child(if show_secret {
                                                     "隐藏 Key"
                                                 } else {
@@ -1409,19 +1673,36 @@ impl SettingsWindow {
                                     div()
                                         .w_full()
                                         .px(px(10.0))
-                                        .py(px(3.0))
-                                        .rounded(px(8.0))
-                                        .bg(p.window_bg)
+                                        .py(px(4.0))
+                                        .rounded(px(8.5))
+                                        .bg(p.surface_recessed)
                                         .border_1()
-                                        .border_color(p.surface_border)
+                                        .border_color(if key_focused {
+                                            p.accent_border
+                                        } else {
+                                            p.surface_border
+                                        })
+                                        .shadow(if key_focused {
+                                            p.focus_ring_shadows()
+                                        } else {
+                                            p.recessed_shadows()
+                                        })
                                         .child(self.svc_key_input.clone()),
                                 ),
                         )
-                        .child(self.render_field_box("模型名称 (Model)", self.svc_model_input.clone(), p))
+                        .child(self.render_field_box(
+                            "模型名称 (Model)",
+                            self.svc_model_input.clone(),
+                            p,
+                            window,
+                            cx,
+                        ))
                         .child(self.render_field_box(
                             "系统提示词 (System Prompt)",
                             self.svc_prompt_input.clone(),
                             p,
+                            window,
+                            cx,
                         ));
                 }
                 ServiceKind::DeepL { use_free_api, .. } => {
@@ -1446,7 +1727,7 @@ impl SettingsWindow {
                                             transparent_black()
                                         })
                                         .text_size(px(11.5))
-                                        .text_color(if is_free { p.accent } else { p.text_secondary })
+                                        .text_color(if is_free { p.accent_text } else { p.text_secondary })
                                         .cursor(CursorStyle::PointingHand)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if let Some(s) =
@@ -1474,7 +1755,7 @@ impl SettingsWindow {
                                             transparent_black()
                                         })
                                         .text_size(px(11.5))
-                                        .text_color(if !is_free { p.accent } else { p.text_secondary })
+                                        .text_color(if !is_free { p.accent_text } else { p.text_secondary })
                                         .cursor(CursorStyle::PointingHand)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if let Some(s) =
@@ -1489,7 +1770,13 @@ impl SettingsWindow {
                                         .child("Pro API (api.deepl.com)"),
                                 ),
                         )
-                        .child(self.render_field_box("DeepL Auth Key", self.svc_key_input.clone(), p));
+                        .child(self.render_field_box(
+                            "DeepL Auth Key",
+                            self.svc_key_input.clone(),
+                            p,
+                            window,
+                            cx,
+                        ));
                 }
                 ServiceKind::CustomHttp { method, .. } => {
                     let is_post = !method.eq_ignore_ascii_case("GET");
@@ -1513,7 +1800,7 @@ impl SettingsWindow {
                                         .rounded(px(6.0))
                                         .bg(if is_post { p.accent_soft } else { p.pill_bg })
                                         .text_size(px(11.5))
-                                        .text_color(if is_post { p.accent } else { p.text_secondary })
+                                        .text_color(if is_post { p.accent_text } else { p.text_secondary })
                                         .cursor(CursorStyle::PointingHand)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if let Some(s) =
@@ -1535,7 +1822,7 @@ impl SettingsWindow {
                                         .rounded(px(6.0))
                                         .bg(if !is_post { p.accent_soft } else { p.pill_bg })
                                         .text_size(px(11.5))
-                                        .text_color(if !is_post { p.accent } else { p.text_secondary })
+                                        .text_color(if !is_post { p.accent_text } else { p.text_secondary })
                                         .cursor(CursorStyle::PointingHand)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if let Some(s) =
@@ -1554,21 +1841,29 @@ impl SettingsWindow {
                             "URL（支持 {{text}} / {{from}} / {{to}}）",
                             self.svc_url_input.clone(),
                             p,
+                            window,
+                            cx,
                         ))
                         .child(self.render_field_box(
                             "Headers（Key: Value，多行或单行）",
                             self.svc_headers_input.clone(),
                             p,
+                            window,
+                            cx,
                         ))
                         .child(self.render_field_box(
                             "Body 模板（{{text}} 自动 JSON 转义）",
                             self.svc_body_input.clone(),
                             p,
+                            window,
+                            cx,
                         ))
                         .child(self.render_field_box(
                             "响应 JSON 提取路径（如 data 或 translations.0.text）",
                             self.svc_json_path_input.clone(),
                             p,
+                            window,
+                            cx,
                         ));
                 }
             }
@@ -1589,18 +1884,26 @@ impl SettingsWindow {
                         .child(
                             div()
                                 .id("btn-test-selected-svc")
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
                                 .px(px(12.0))
-                                .py(px(5.0))
-                                .rounded(px(7.0))
-                                .bg(p.accent)
+                                .py(px(5.5))
+                                .rounded(px(8.0))
+                                .bg(p.accent_button_bg())
+                                .border_1()
+                                .border_color(rgba(0xffffff22))
+                                .shadow(p.accent_button_shadows())
                                 .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgba(0xffffffff))
                                 .cursor(CursorStyle::PointingHand)
-                                .hover(|s| s.opacity(0.9))
+                                .hover(|s| s.opacity(0.92))
+                                .active(|s| s.opacity(0.78))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.run_selected_service_test(cx);
                                 }))
+                                .child(icon(IconKind::Translate, 12.0, rgba(0xffffffff).into()))
                                 .child("测试翻译"),
                         ),
                 )
@@ -1618,10 +1921,11 @@ impl SettingsWindow {
                 div()
                     .w_full()
                     .min_w_0()
-                    .rounded(px(11.0))
-                    .bg(p.surface_bg)
+                    .rounded(px(12.0))
+                    .bg(p.card_bg())
                     .border_1()
                     .border_color(p.surface_border)
+                    .shadow(p.card_shadows())
                     .p(px(13.0))
                     .flex()
                     .flex_col()
@@ -1650,7 +1954,7 @@ impl SettingsWindow {
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(5.5))
                             .child(a1)
                             .child(a2)
                             .child(a3)
@@ -1675,24 +1979,8 @@ impl SettingsWindow {
         let attempted_str = attempted_binding.map(|b| b.display()).unwrap_or_default();
 
         match report {
-            ConflictReport::Unbound => None,
-            ConflictReport::Ok { is_registered } => Some(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .px(px(9.0))
-                    .py(px(5.0))
-                    .rounded(px(7.0))
-                    .bg(p.success_soft)
-                    .text_size(px(11.5))
-                    .text_color(p.success)
-                    .child(if *is_registered {
-                        "✓ Win32 全局热键已生效 · 无冲突"
-                    } else {
-                        "✓ 已验证可用 · 无冲突"
-                    }),
-            ),
+            // Healthy & unbound states render cleanly as compact inline status pills (zero banner clutter!)
+            ConflictReport::Unbound | ConflictReport::Ok { .. } => None,
             ConflictReport::CommonAppWarning {
                 app_hint,
                 is_registered,
@@ -1799,14 +2087,14 @@ impl SettingsWindow {
                         .px(px(10.0))
                         .py(px(8.0))
                         .rounded(px(8.0))
-                        .bg(rgba(0xef44441f))
+                        .bg(p.danger_soft)
                         .border_1()
-                        .border_color(rgba(0xf8717166))
+                        .border_color(p.danger_border)
                         .child(
                             div()
                                 .text_size(px(11.5))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgba(0xf87171ff))
+                                .text_color(p.danger)
                                 .child(format!(
                                     "✕ 应用内冲突：{attempted_str} 已分配给「{}」",
                                     other.title()
@@ -1828,10 +2116,12 @@ impl SettingsWindow {
                                             .px(px(8.5))
                                             .py(px(3.0))
                                             .rounded(px(6.0))
-                                            .bg(rgba(0xef444438))
+                                            .bg(p.danger_soft)
+                                            .border_1()
+                                            .border_color(p.danger_border)
                                             .text_size(px(11.0))
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgba(0xfca5a5ff))
+                                            .text_color(p.danger)
                                             .cursor(CursorStyle::PointingHand)
                                             .hover(|s| s.opacity(0.88))
                                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1888,7 +2178,7 @@ impl SettingsWindow {
                             .border_color(p.accent_border)
                             .text_size(px(11.0))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.accent)
+                            .text_color(p.accent_text)
                             .cursor(CursorStyle::PointingHand)
                             .hover(|st| st.opacity(0.88))
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1909,14 +2199,14 @@ impl SettingsWindow {
                         .px(px(10.0))
                         .py(px(8.0))
                         .rounded(px(8.0))
-                        .bg(rgba(0xef44441f))
+                        .bg(p.danger_soft)
                         .border_1()
-                        .border_color(rgba(0xf8717166))
+                        .border_color(p.danger_border)
                         .child(
                             div()
                                 .text_size(px(11.5))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgba(0xf87171ff))
+                                .text_color(p.danger)
                                 .child(format!(
                                     "✕ 系统热键占用：{attempted_str} 已被当前运行的其他程序注册 (Win32 1409){hint_extra}"
                                 )),
@@ -1978,7 +2268,7 @@ impl SettingsWindow {
                             .border_color(p.accent_border)
                             .text_size(px(11.0))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.accent)
+                            .text_color(p.accent_text)
                             .cursor(CursorStyle::PointingHand)
                             .hover(|st| st.opacity(0.88))
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1995,14 +2285,14 @@ impl SettingsWindow {
                         .px(px(10.0))
                         .py(px(8.0))
                         .rounded(px(8.0))
-                        .bg(rgba(0xef44441f))
+                        .bg(p.danger_soft)
                         .border_1()
-                        .border_color(rgba(0xf8717166))
+                        .border_color(p.danger_border)
                         .child(
                             div()
                                 .text_size(px(11.5))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgba(0xf87171ff))
+                                .text_color(p.danger)
                                 .child(format!("✕ 不可用 ({attempted_str})：{reason}")),
                         )
                         .child(
@@ -2084,6 +2374,14 @@ impl SettingsWindow {
             };
 
             let has_binding = current_binding.is_some();
+            let inline_ok_label = match &banner_report {
+                ConflictReport::Ok { is_registered } if !is_recording => Some(if *is_registered {
+                    "已生效"
+                } else {
+                    "可用"
+                }),
+                _ => None,
+            };
             let banner = self.render_conflict_banner(
                 action,
                 banner_binding.as_ref(),
@@ -2097,17 +2395,23 @@ impl SettingsWindow {
                 div()
                     .w_full()
                     .min_w_0()
-                    .rounded(px(11.0))
-                    .bg(p.surface_bg)
+                    .rounded(px(12.0))
+                    .bg(p.card_bg())
                     .border_1()
                     .border_color(if is_recording {
-                        p.accent
+                        p.accent_border
                     } else if banner_report.is_blocking_conflict() {
-                        rgba(0xf8717166).into()
+                        p.danger_border
                     } else {
                         p.surface_border
                     })
-                    .p(px(12.0))
+                    .shadow(if is_recording {
+                        p.focus_ring_shadows()
+                    } else {
+                        p.card_shadows()
+                    })
+                    .px(px(13.0))
+                    .py(px(11.0))
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
@@ -2125,17 +2429,52 @@ impl SettingsWindow {
                                     .min_w_0()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(2.0))
+                                    .gap(px(2.5))
                                     .child(
                                         div()
-                                            .text_size(px(13.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(p.text_primary)
-                                            .child(action.title()),
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(7.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(p.text_primary)
+                                                    .child(action.title()),
+                                            )
+                                            .when_some(inline_ok_label, |el, ok_lbl| {
+                                                el.child(
+                                                    div()
+                                                        .flex_none()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(4.0))
+                                                        .px(px(6.0))
+                                                        .py(px(1.5))
+                                                        .rounded(px(999.0))
+                                                        .bg(p.success_soft)
+                                                        .border_1()
+                                                        .border_color(p.success_border)
+                                                        .child(
+                                                            div()
+                                                                .w(px(5.0))
+                                                                .h(px(5.0))
+                                                                .rounded(px(999.0))
+                                                                .bg(p.success),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(10.0))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(p.success)
+                                                                .child(ok_lbl),
+                                                        ),
+                                                )
+                                            }),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(11.5))
+                                            .text_size(px(11.0))
                                             .text_color(p.text_muted)
                                             .child(action.description()),
                                     ),
@@ -2149,24 +2488,32 @@ impl SettingsWindow {
                                     .child(
                                         div()
                                             .id(SharedString::from(format!("rec-{}", action.id())))
+                                            .when(!is_recording, |el| {
+                                                el.min_w(px(124.0)).justify_center()
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
                                             .px(px(11.0))
                                             .py(px(5.5))
                                             .rounded(px(8.0))
                                             .bg(if is_recording {
                                                 p.accent_soft
                                             } else {
-                                                p.window_bg
+                                                p.keycap_bg
                                             })
                                             .border_1()
                                             .border_color(if is_recording {
                                                 p.accent
                                             } else {
-                                                p.surface_border
+                                                p.keycap_border
                                             })
+                                            .shadow(p.keycap_shadows())
+                                            .font_family("Consolas")
                                             .text_size(px(12.0))
-                                            .font_weight(FontWeight::MEDIUM)
+                                            .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(if is_recording {
-                                                p.accent
+                                                p.accent_text
                                             } else if has_binding {
                                                 p.text_primary
                                             } else {
@@ -2174,6 +2521,7 @@ impl SettingsWindow {
                                             })
                                             .cursor(CursorStyle::PointingHand)
                                             .hover(|s| s.border_color(p.accent_border))
+                                            .active(|s| s.opacity(0.82))
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.pending_conflict = None;
                                                 if this.recording_action == Some(action) {
@@ -2184,6 +2532,23 @@ impl SettingsWindow {
                                                 }
                                                 cx.notify();
                                             }))
+                                            .when(is_recording, |el| {
+                                                el.child(
+                                                    div()
+                                                        .w(px(6.5))
+                                                        .h(px(6.5))
+                                                        .rounded(px(999.0))
+                                                        .bg(p.accent)
+                                                        .with_animation(
+                                                            SharedString::from(format!(
+                                                                "rec-dot-{}",
+                                                                action.id()
+                                                            )),
+                                                            pulse_animation(850),
+                                                            |d, v| d.opacity(v),
+                                                        ),
+                                                )
+                                            })
                                             .child(keycap_text),
                                     )
                                     .when(has_binding && !is_recording, |el| {
@@ -2193,22 +2558,23 @@ impl SettingsWindow {
                                                     "clr-{}",
                                                     action.id()
                                                 )))
-                                                .px(px(7.0))
-                                                .py(px(5.5))
-                                                .rounded(px(7.0))
+                                                .w(px(26.0))
+                                                .h(px(26.0))
+                                                .rounded(px(7.5))
                                                 .bg(p.pill_bg)
-                                                .text_size(px(11.0))
-                                                .text_color(p.text_muted)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
                                                 .cursor(CursorStyle::PointingHand)
-                                                .hover(|s| {
-                                                    s.bg(p.surface_hover).text_color(p.text_primary)
-                                                })
+                                                .hover(|s| s.bg(p.danger_soft))
+                                                .active(|s| s.opacity(0.78))
+                                                .tooltip(kip_tooltip("清除快捷键", p.mode))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.pending_conflict = None;
                                                     this.config.hotkeys.set(action, None);
                                                     this.apply_hotkeys_and_rescan(cx);
                                                 }))
-                                                .child("清除"),
+                                                .child(icon(IconKind::Trash, 12.0, p.text_muted)),
                                         )
                                     }),
                             ),
@@ -2222,17 +2588,24 @@ impl SettingsWindow {
             .min_w_0()
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(10.0))
             // Summary HUD bar
             .child(
                 div()
                     .w_full()
                     .min_w_0()
-                    .rounded(px(11.0))
-                    .bg(p.surface_bg)
+                    .rounded(px(12.0))
+                    .bg(p.card_bg())
                     .border_1()
-                    .border_color(p.surface_border)
-                    .p(px(12.0))
+                    .border_color(if total_conflicts > 0 {
+                        p.danger_border
+                    } else if total_warnings > 0 {
+                        p.warning_border
+                    } else {
+                        p.success_border
+                    })
+                    .shadow(p.card_shadows())
+                    .p(px(13.0))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -2242,32 +2615,72 @@ impl SettingsWindow {
                             .flex_1()
                             .min_w_0()
                             .flex()
-                            .flex_col()
-                            .gap(px(2.5))
+                            .items_center()
+                            .gap(px(10.0))
                             .child(
                                 div()
-                                    .text_size(px(13.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if total_conflicts > 0 {
-                                        rgba(0xf87171ff).into()
+                                    .w(px(32.0))
+                                    .h(px(32.0))
+                                    .flex_none()
+                                    .rounded(px(9.0))
+                                    .bg(if total_conflicts > 0 {
+                                        p.danger_soft
                                     } else if total_warnings > 0 {
-                                        p.warning
+                                        p.warning_soft
                                     } else {
-                                        p.success
+                                        p.success_soft
                                     })
-                                    .child(if total_conflicts > 0 {
-                                        format!("检测到 {total_conflicts} 处快捷键冲突，可点击下方推荐键一键解决")
-                                    } else if total_warnings > 0 {
-                                        format!("全部全局热键已生效 · 有 {total_warnings} 项常见软件冲突提醒")
-                                    } else {
-                                        "全部全局热键已实时探测通过 · 零冲突".into()
-                                    }),
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(icon(
+                                        if total_conflicts > 0 || total_warnings > 0 {
+                                            IconKind::AlertTriangle
+                                        } else {
+                                            IconKind::ShieldCheck
+                                        },
+                                        16.0,
+                                        if total_conflicts > 0 {
+                                            p.danger
+                                        } else if total_warnings > 0 {
+                                            p.warning
+                                        } else {
+                                            p.success
+                                        },
+                                    )),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.0))
-                                    .text_color(p.text_muted)
-                                    .child("三层智能检测：应用内重复 · 微信/QQ/Snipaste/系统保留库 · Win32 实时占用探测"),
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.5))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if total_conflicts > 0 {
+                                                p.danger
+                                            } else if total_warnings > 0 {
+                                                p.warning
+                                            } else {
+                                                p.success
+                                            })
+                                            .child(if total_conflicts > 0 {
+                                                format!("检测到 {total_conflicts} 处快捷键冲突，可点击下方推荐键一键解决")
+                                            } else if total_warnings > 0 {
+                                                format!("全部全局热键已生效 · 有 {total_warnings} 项常见软件冲突提醒")
+                                            } else {
+                                                "全部全局热键已实时探测通过 · 零冲突".into()
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(p.text_muted)
+                                            .child("三层实时检测：应用内重复 · 常见软件冲突库 · Win32 占用探测"),
+                                    ),
                             ),
                     )
                     .child(
@@ -2279,33 +2692,42 @@ impl SettingsWindow {
                             .child(
                                 div()
                                     .id("btn-rescan-hotkeys")
-                                    .px(px(9.0))
-                                    .py(px(5.0))
-                                    .rounded(px(7.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.5))
+                                    .px(px(9.5))
+                                    .py(px(5.5))
+                                    .rounded(px(7.5))
                                     .bg(p.accent_soft)
                                     .border_1()
                                     .border_color(p.accent_border)
                                     .text_size(px(11.5))
-                                    .text_color(p.accent)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.accent_text)
                                     .cursor(CursorStyle::PointingHand)
                                     .hover(|s| s.opacity(0.88))
+                                    .active(|s| s.opacity(0.76))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.pending_conflict = None;
                                         this.apply_hotkeys_and_rescan(cx);
                                     }))
+                                    .child(icon(IconKind::Refresh, 12.0, p.accent_text))
                                     .child("重新扫描"),
                             )
                             .child(
                                 div()
                                     .id("btn-reset-hotkeys")
-                                    .px(px(9.0))
-                                    .py(px(5.0))
-                                    .rounded(px(7.0))
+                                    .px(px(9.5))
+                                    .py(px(5.5))
+                                    .rounded(px(7.5))
                                     .bg(p.pill_bg)
+                                    .border_1()
+                                    .border_color(p.surface_border)
                                     .text_size(px(11.5))
                                     .text_color(p.text_secondary)
                                     .cursor(CursorStyle::PointingHand)
-                                    .hover(|s| s.bg(p.surface_hover))
+                                    .hover(|s| s.bg(p.surface_hover).text_color(p.text_primary))
+                                    .active(|s| s.bg(p.surface_active))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.pending_conflict = None;
                                         this.recording_action = None;
@@ -2336,31 +2758,80 @@ impl SettingsWindow {
                 .id(id)
                 .flex_1()
                 .min_w_0()
-                .p(px(10.0))
-                .rounded(px(9.0))
-                .bg(if selected { p.accent_soft } else { p.window_bg })
+                .p(px(11.0))
+                .rounded(px(10.0))
+                .bg(if selected {
+                    p.accent_soft
+                } else {
+                    p.surface_recessed
+                })
                 .border_1()
-                .border_color(if selected { p.accent } else { p.surface_border })
+                .border_color(if selected { p.accent } else { p.divider })
                 .cursor(CursorStyle::PointingHand)
-                .hover(|s| if selected { s } else { s.bg(p.surface_hover) })
+                .hover(|s| {
+                    if selected {
+                        s
+                    } else {
+                        s.bg(p.surface_hover).border_color(p.surface_border)
+                    }
+                })
+                .active(|s| s.opacity(0.84))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.config.ocr.engine = kind;
                     this.persist_and_broadcast(cx);
                 }))
                 .flex()
                 .flex_col()
-                .gap(px(3.0))
+                .gap(px(4.5))
                 .child(
                     div()
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if selected { p.accent } else { p.text_primary })
-                        .child(title),
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if selected {
+                                    p.accent_text
+                                } else {
+                                    p.text_primary
+                                })
+                                .child(title),
+                        )
+                        // Crisp pixel-centered 14x14 radio circle (12x12 inner, 6x6 dot => 3px symmetric inset)
+                        .child(
+                            div()
+                                .w(px(14.0))
+                                .h(px(14.0))
+                                .flex_none()
+                                .rounded(px(999.0))
+                                .border_1()
+                                .border_color(if selected {
+                                    p.accent
+                                } else {
+                                    p.surface_border_strong
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(selected, |el| {
+                                    el.child(
+                                        div().w(px(6.0)).h(px(6.0)).rounded(px(999.0)).bg(p.accent),
+                                    )
+                                }),
+                        ),
                 )
                 .child(
                     div()
                         .text_size(px(11.0))
-                        .text_color(p.text_muted)
+                        .line_height(px(16.5))
+                        .text_color(if selected {
+                            p.text_secondary
+                        } else {
+                            p.text_muted
+                        })
                         .child(desc),
                 )
         };
@@ -2391,6 +2862,7 @@ impl SettingsWindow {
         for opt in OCR_MODEL_OPTIONS {
             let st = OcrManager::local_status(opt.id);
             let selected = active_model == opt.id;
+            let model_active = selected && active_engine == OcrEngineKind::RapidOcr;
             let opt_id = opt.id;
             let size_label = if st.ready {
                 format!("{:.1} MB", st.downloaded_bytes as f64 / (1024.0 * 1024.0))
@@ -2402,14 +2874,18 @@ impl SettingsWindow {
                 div()
                     .w_full()
                     .min_w_0()
-                    .p(px(10.0))
-                    .rounded(px(9.0))
-                    .bg(if selected { p.accent_soft } else { p.window_bg })
+                    .p(px(10.5))
+                    .rounded(px(9.5))
+                    .bg(if model_active {
+                        p.accent_soft
+                    } else {
+                        p.surface_recessed
+                    })
                     .border_1()
-                    .border_color(if selected {
+                    .border_color(if model_active {
                         p.accent_border
                     } else {
-                        p.surface_border
+                        p.divider
                     })
                     .flex()
                     .items_center()
@@ -2430,18 +2906,18 @@ impl SettingsWindow {
                             }))
                             .flex()
                             .flex_col()
-                            .gap(px(2.5))
+                            .gap(px(3.0))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(px(7.0))
                                     .child(
                                         div()
                                             .text_size(px(12.5))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(if selected {
-                                                p.accent
+                                            .text_color(if model_active {
+                                                p.accent_text
                                             } else {
                                                 p.text_primary
                                             })
@@ -2449,27 +2925,49 @@ impl SettingsWindow {
                                     )
                                     .child(
                                         div()
-                                            .px(px(6.0))
-                                            .py(px(1.0))
-                                            .rounded(px(5.0))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .px(px(6.5))
+                                            .py(px(1.5))
+                                            .rounded(px(999.0))
                                             .bg(if st.ready { p.success_soft } else { p.pill_bg })
-                                            .text_size(px(10.5))
+                                            .border_1()
+                                            .border_color(if st.ready {
+                                                p.success_border
+                                            } else {
+                                                transparent_black()
+                                            })
+                                            .text_size(px(10.0))
                                             .text_color(if st.ready {
                                                 p.success
                                             } else {
                                                 p.text_muted
                                             })
+                                            .when(st.ready, |el| {
+                                                el.child(icon(IconKind::Check, 10.0, p.success))
+                                            })
                                             .child(if st.ready {
-                                                format!("✓ 已就绪 · {size_label}")
+                                                "已就绪 ·"
                                             } else {
-                                                format!("未下载 · {size_label}")
-                                            }),
+                                                "未下载 ·"
+                                            })
+                                            .child(
+                                                div()
+                                                    .font_family("Consolas")
+                                                    .text_size(px(10.0))
+                                                    .child(size_label),
+                                            ),
                                     ),
                             )
                             .child(
                                 div()
                                     .text_size(px(11.0))
-                                    .text_color(p.text_muted)
+                                    .text_color(if model_active {
+                                        p.text_secondary
+                                    } else {
+                                        p.text_muted
+                                    })
                                     .child(opt.subtitle),
                             ),
                     )
@@ -2483,22 +2981,32 @@ impl SettingsWindow {
                                 el.child(
                                     div()
                                         .id(SharedString::from(format!("dl-{opt_id}")))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.5))
                                         .px(px(10.0))
                                         .py(px(5.0))
-                                        .rounded(px(7.0))
-                                        .bg(p.accent)
+                                        .rounded(px(7.5))
+                                        .bg(p.accent_soft)
+                                        .border_1()
+                                        .border_color(p.accent_border)
                                         .text_size(px(11.5))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgba(0xffffffff))
+                                        .text_color(p.accent_text)
                                         .cursor(if is_downloading {
                                             CursorStyle::Arrow
                                         } else {
                                             CursorStyle::PointingHand
                                         })
-                                        .opacity(if is_downloading { 0.55 } else { 1.0 })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.start_model_download(opt_id, cx);
-                                        }))
+                                        .opacity(if is_downloading { 0.45 } else { 1.0 })
+                                        .when(!is_downloading, |btn| {
+                                            btn.hover(|s| s.opacity(0.88))
+                                                .active(|s| s.opacity(0.75))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.start_model_download(opt_id, cx);
+                                                }))
+                                        })
+                                        .child(icon(IconKind::Download, 11.5, p.accent_text))
                                         .child("一键下载"),
                                 )
                             })
@@ -2506,60 +3014,55 @@ impl SettingsWindow {
                                 el.child(
                                     div()
                                         .id(SharedString::from(format!("use-{opt_id}")))
-                                        .px(px(9.0))
+                                        .px(px(9.5))
                                         .py(px(4.5))
-                                        .rounded(px(7.0))
-                                        .bg(
-                                            if selected && active_engine == OcrEngineKind::RapidOcr
-                                            {
-                                                p.success_soft
-                                            } else {
-                                                p.pill_bg
-                                            },
-                                        )
+                                        .rounded(px(7.5))
+                                        .bg(if model_active {
+                                            p.success_soft
+                                        } else {
+                                            p.surface_bg
+                                        })
+                                        .border_1()
+                                        .border_color(if model_active {
+                                            p.success_border
+                                        } else {
+                                            p.surface_border
+                                        })
                                         .text_size(px(11.5))
-                                        .text_color(
-                                            if selected && active_engine == OcrEngineKind::RapidOcr
-                                            {
-                                                p.success
-                                            } else {
-                                                p.text_primary
-                                            },
-                                        )
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if model_active {
+                                            p.success
+                                        } else {
+                                            p.text_primary
+                                        })
                                         .cursor(CursorStyle::PointingHand)
+                                        .hover(|s| s.bg(p.surface_hover))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.config.ocr.model_set = opt_id.to_string();
                                             this.config.ocr.engine = OcrEngineKind::RapidOcr;
                                             this.persist_and_broadcast(cx);
                                         }))
-                                        .child(
-                                            if selected && active_engine == OcrEngineKind::RapidOcr
-                                            {
-                                                "使用中"
-                                            } else {
-                                                "启用"
-                                            },
-                                        ),
+                                        .child(if model_active { "使用中" } else { "启用" }),
                                 )
                                 .child(
                                     div()
                                         .id(SharedString::from(format!("del-{opt_id}")))
-                                        .px(px(8.0))
-                                        .py(px(4.5))
-                                        .rounded(px(7.0))
+                                        .w(px(26.0))
+                                        .h(px(26.0))
+                                        .rounded(px(7.5))
                                         .bg(p.pill_bg)
-                                        .text_size(px(11.0))
-                                        .text_color(p.text_muted)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
                                         .cursor(CursorStyle::PointingHand)
-                                        .hover(|s| {
-                                            s.bg(rgba(0xef444424)).text_color(rgba(0xf87171ff))
-                                        })
+                                        .hover(|s| s.bg(p.danger_soft))
+                                        .tooltip(kip_tooltip("删除本地模型文件", p.mode))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             let _ = this.ocr_manager.delete_local_model(opt_id);
                                             this.ocr_download = ModelDownloadState::Idle;
                                             cx.notify();
                                         }))
-                                        .child("删除"),
+                                        .child(icon(IconKind::Trash, 12.0, p.text_muted)),
                                 )
                             }),
                     ),
@@ -2578,7 +3081,7 @@ impl SettingsWindow {
                     .border_1()
                     .border_color(p.accent_border)
                     .text_size(px(11.5))
-                    .text_color(p.accent)
+                    .text_color(p.accent_text)
                     .child(progress.clone()),
             ),
             ModelDownloadState::Done(msg) => Some(
@@ -2588,6 +3091,8 @@ impl SettingsWindow {
                     .py(px(7.0))
                     .rounded(px(8.0))
                     .bg(p.success_soft)
+                    .border_1()
+                    .border_color(p.success_border)
                     .text_size(px(11.5))
                     .text_color(p.success)
                     .child(format!("✓ {msg}")),
@@ -2598,9 +3103,11 @@ impl SettingsWindow {
                     .px(px(10.0))
                     .py(px(7.0))
                     .rounded(px(8.0))
-                    .bg(rgba(0xef444422))
+                    .bg(p.danger_soft)
+                    .border_1()
+                    .border_color(p.danger_border)
                     .text_size(px(11.5))
-                    .text_color(rgba(0xf87171ff))
+                    .text_color(p.danger)
                     .child(format!("✕ 下载失败：{err}")),
             ),
         };
@@ -2627,7 +3134,11 @@ impl SettingsWindow {
                         transparent_black()
                     })
                     .text_size(px(11.5))
-                    .text_color(if active { p.accent } else { p.text_secondary })
+                    .text_color(if active {
+                        p.accent_text
+                    } else {
+                        p.text_secondary
+                    })
                     .cursor(CursorStyle::PointingHand)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.config.ocr.idle_unload_minutes = mins;
@@ -2663,10 +3174,11 @@ impl SettingsWindow {
                 div()
                     .w_full()
                     .min_w_0()
-                    .rounded(px(11.0))
-                    .bg(p.surface_bg)
+                    .rounded(px(12.0))
+                    .bg(p.card_bg())
                     .border_1()
                     .border_color(p.surface_border)
+                    .shadow(p.card_shadows())
                     .p(px(14.0))
                     .flex()
                     .flex_col()
@@ -2693,10 +3205,11 @@ impl SettingsWindow {
                 div()
                     .w_full()
                     .min_w_0()
-                    .rounded(px(11.0))
-                    .bg(p.surface_bg)
+                    .rounded(px(12.0))
+                    .bg(p.card_bg())
                     .border_1()
                     .border_color(p.surface_border)
+                    .shadow(p.card_shadows())
                     .p(px(14.0))
                     .flex()
                     .flex_col()
@@ -2728,10 +3241,11 @@ impl SettingsWindow {
                 div()
                     .w_full()
                     .min_w_0()
-                    .rounded(px(11.0))
-                    .bg(p.surface_bg)
+                    .rounded(px(12.0))
+                    .bg(p.card_bg())
                     .border_1()
                     .border_color(p.surface_border)
+                    .shadow(p.card_shadows())
                     .p(px(14.0))
                     .flex()
                     .flex_col()
@@ -2891,6 +3405,44 @@ impl SettingsWindow {
             },
             cx,
         );
+        let launch_at_login_toggle = self.render_toggle_pill(
+            "toggle-launch-at-login",
+            self.config.launch_at_login,
+            "开启",
+            "关闭",
+            p,
+            |this, _, cx| {
+                let target = !this.config.launch_at_login;
+                match platform::set_launch_at_login(target) {
+                    Ok(()) => {
+                        this.config.launch_at_login = target;
+                        this.general_notice = Some(if target {
+                            "✓ 已开启开机自动启动".into()
+                        } else {
+                            "已关闭开机自动启动".into()
+                        });
+                        this.persist_and_broadcast(cx);
+                    }
+                    Err(err) => {
+                        this.general_notice = Some(format!("设置开机自启失败：{err:#}"));
+                        cx.notify();
+                    }
+                }
+            },
+            cx,
+        );
+        let smart_join_toggle = self.render_toggle_pill(
+            "toggle-smart-join",
+            self.config.smart_join_lines,
+            "开启",
+            "关闭",
+            p,
+            |this, _, cx| {
+                this.config.smart_join_lines = !this.config.smart_join_lines;
+                this.persist_and_broadcast(cx);
+            },
+            cx,
+        );
 
         let cfg_path = KipConfig::config_path().to_string_lossy().into_owned();
         let update_card = self.render_update_card(p, cx);
@@ -2904,10 +3456,11 @@ impl SettingsWindow {
             .child(update_card)
             .child(
                 div()
-                    .rounded(px(11.0))
-                    .bg(p.surface_bg)
+                    .rounded(px(12.0))
+                    .bg(p.card_bg())
                     .border_1()
                     .border_color(p.surface_border)
+                    .shadow(p.card_shadows())
                     .p(px(14.0))
                     .flex()
                     .flex_col()
@@ -2922,35 +3475,125 @@ impl SettingsWindow {
                     .child(
                         div()
                             .flex()
-                            .gap(px(8.0))
+                            .gap(px(10.0))
                             .child(
                                 div()
                                     .id("theme-dark-card")
                                     .flex_1()
+                                    .min_w_0()
                                     .p(px(11.0))
-                                    .rounded(px(9.0))
-                                    .bg(if dark { p.accent_soft } else { p.window_bg })
-                                    .border_1()
-                                    .border_color(if dark {
-                                        p.accent
+                                    .rounded(px(10.0))
+                                    .bg(if dark {
+                                        p.accent_soft
                                     } else {
-                                        p.surface_border
+                                        p.surface_recessed
                                     })
+                                    .border_1()
+                                    .border_color(if dark { p.accent } else { p.divider })
                                     .cursor(CursorStyle::PointingHand)
+                                    .hover(|s| {
+                                        if dark {
+                                            s
+                                        } else {
+                                            s.bg(p.surface_hover).border_color(p.surface_border)
+                                        }
+                                    })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.set_theme_dark(true, cx);
                                     }))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.0))
+                                    // Miniature Obsidian window mockup
                                     .child(
                                         div()
-                                            .text_size(px(13.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(p.text_primary)
-                                            .child("深色 · Obsidian"),
+                                            .w_full()
+                                            .h(px(46.0))
+                                            .rounded(px(7.0))
+                                            .bg(rgba(0x0d0f15ff))
+                                            .border_1()
+                                            .border_color(rgba(0xffffff1a))
+                                            .overflow_hidden()
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .h(px(12.0))
+                                                    .px(px(6.0))
+                                                    .bg(rgba(0x141822ff))
+                                                    .border_b_1()
+                                                    .border_color(rgba(0xffffff10))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .child(
+                                                        div()
+                                                            .w(px(7.0))
+                                                            .h(px(7.0))
+                                                            .rounded(px(2.0))
+                                                            .bg(rgba(0x6366f1ff)),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w(px(24.0))
+                                                            .h(px(4.0))
+                                                            .rounded(px(2.0))
+                                                            .bg(rgba(0xffffff1c)),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .p(px(5.0))
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(4.0))
+                                                    .child(
+                                                        div()
+                                                            .w_full()
+                                                            .h(px(11.0))
+                                                            .rounded(px(3.5))
+                                                            .bg(rgba(0x181d29ff))
+                                                            .border_1()
+                                                            .border_color(rgba(0x818cf844)),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w(gpui::relative(0.72))
+                                                            .h(px(9.0))
+                                                            .rounded(px(3.5))
+                                                            .bg(rgba(0x181d29ff)),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(if dark {
+                                                        p.accent_text
+                                                    } else {
+                                                        p.text_primary
+                                                    })
+                                                    .child("深色 · Obsidian"),
+                                            )
+                                            .when(dark, |el| {
+                                                el.child(icon(IconKind::Check, 13.0, p.accent_text))
+                                            }),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(11.0))
-                                            .text_color(p.text_muted)
+                                            .text_color(if dark {
+                                                p.text_secondary
+                                            } else {
+                                                p.text_muted
+                                            })
                                             .child("高对比微光描边，夜间阅读更柔和"),
                                     ),
                             )
@@ -2958,41 +3601,140 @@ impl SettingsWindow {
                                 div()
                                     .id("theme-light-card")
                                     .flex_1()
+                                    .min_w_0()
                                     .p(px(11.0))
-                                    .rounded(px(9.0))
-                                    .bg(if !dark { p.accent_soft } else { p.window_bg })
-                                    .border_1()
-                                    .border_color(if !dark {
-                                        p.accent
+                                    .rounded(px(10.0))
+                                    .bg(if !dark {
+                                        p.accent_soft
                                     } else {
-                                        p.surface_border
+                                        p.surface_recessed
                                     })
+                                    .border_1()
+                                    .border_color(if !dark { p.accent } else { p.divider })
                                     .cursor(CursorStyle::PointingHand)
+                                    .hover(|s| {
+                                        if !dark {
+                                            s
+                                        } else {
+                                            s.bg(p.surface_hover).border_color(p.surface_border)
+                                        }
+                                    })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.set_theme_dark(false, cx);
                                     }))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.0))
+                                    // Miniature Porcelain window mockup
                                     .child(
                                         div()
-                                            .text_size(px(13.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(p.text_primary)
-                                            .child("浅色 · Porcelain"),
+                                            .w_full()
+                                            .h(px(46.0))
+                                            .rounded(px(7.0))
+                                            .bg(rgba(0xe7ecf4ff))
+                                            .border_1()
+                                            .border_color(rgba(0x0f172a22))
+                                            .overflow_hidden()
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .h(px(12.0))
+                                                    .px(px(6.0))
+                                                    .bg(rgba(0xffffffff))
+                                                    .border_b_1()
+                                                    .border_color(rgba(0x0f172a18))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .child(
+                                                        div()
+                                                            .w(px(7.0))
+                                                            .h(px(7.0))
+                                                            .rounded(px(2.0))
+                                                            .bg(rgba(0x4f46e5ff)),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w(px(24.0))
+                                                            .h(px(4.0))
+                                                            .rounded(px(2.0))
+                                                            .bg(rgba(0x0f172a20)),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .p(px(5.0))
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(4.0))
+                                                    .child(
+                                                        div()
+                                                            .w_full()
+                                                            .h(px(11.0))
+                                                            .rounded(px(3.5))
+                                                            .bg(rgba(0xffffffff))
+                                                            .border_1()
+                                                            .border_color(rgba(0x4f46e548))
+                                                            .shadow(vec![BoxShadow::new(
+                                                                px(0.0),
+                                                                px(1.0),
+                                                                rgba(0x0f172a12).into(),
+                                                            )
+                                                            .blur_radius(px(2.0))]),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w(gpui::relative(0.72))
+                                                            .h(px(9.0))
+                                                            .rounded(px(3.5))
+                                                            .bg(rgba(0xffffffff))
+                                                            .border_1()
+                                                            .border_color(rgba(0x0f172a18)),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(if !dark {
+                                                        p.accent_text
+                                                    } else {
+                                                        p.text_primary
+                                                    })
+                                                    .child("浅色 · Porcelain"),
+                                            )
+                                            .when(!dark, |el| {
+                                                el.child(icon(IconKind::Check, 13.0, p.accent_text))
+                                            }),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(11.0))
-                                            .text_color(p.text_muted)
-                                            .child("经典 macOS Bob 清爽明亮风格"),
+                                            .text_color(if !dark {
+                                                p.text_secondary
+                                            } else {
+                                                p.text_muted
+                                            })
+                                            .child("清透暖瓷质感，日间阅读明亮通透"),
                                     ),
                             ),
                     ),
             )
             .child(
                 div()
-                    .rounded(px(11.0))
-                    .bg(p.surface_bg)
+                    .rounded(px(12.0))
+                    .bg(p.card_bg())
                     .border_1()
                     .border_color(p.surface_border)
+                    .shadow(p.card_shadows())
                     .p(px(14.0))
                     .flex()
                     .flex_col()
@@ -3002,8 +3744,11 @@ impl SettingsWindow {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(8.0))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .gap(px(2.0))
@@ -3109,31 +3854,157 @@ impl SettingsWindow {
                                     ),
                             )
                             .child(start_minimized_toggle),
+                    )
+                    .child(div().h(px(1.0)).w_full().bg(p.divider))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text_primary)
+                                            .child("开机自动启动 Kip"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(p.text_muted)
+                                            .child("登录系统时自动后台启动，随时可用全局热键呼出"),
+                                    ),
+                            )
+                            .child(launch_at_login_toggle),
+                    )
+                    .child(div().h(px(1.0)).w_full().bg(p.divider))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text_primary)
+                                            .child("PDF / OCR 智能合并断行"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(p.text_muted)
+                                            .child("自动消除论文/截图中多余的句中硬换行与英文连字符断词，保留段落空行"),
+                                    ),
+                            )
+                            .child(smart_join_toggle),
                     ),
             )
             .child(
                 div()
-                    .rounded(px(11.0))
-                    .bg(p.surface_bg)
+                    .rounded(px(12.0))
+                    .bg(p.card_bg())
                     .border_1()
                     .border_color(p.surface_border)
-                    .p(px(12.0))
+                    .shadow(p.card_shadows())
+                    .p(px(13.0))
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(8.0))
                     .child(
                         div()
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.text_secondary)
-                            .child("本地配置文件路径"),
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text_primary)
+                                            .child("快捷方式与本地数据"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(p.text_muted)
+                                            .child(cfg_path),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-create-shortcut")
+                                    .flex_none()
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .rounded(px(7.0))
+                                    .bg(p.pill_bg)
+                                    .border_1()
+                                    .border_color(p.surface_border)
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text_primary)
+                                    .cursor(CursorStyle::PointingHand)
+                                    .hover(|s| {
+                                        s.bg(p.accent_soft)
+                                            .border_color(p.accent_border)
+                                            .text_color(p.accent_text)
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        match platform::create_desktop_shortcut() {
+                                            Ok(p) => {
+                                                this.general_notice = Some(format!(
+                                                    "✓ 已创建桌面快捷方式：{}",
+                                                    p.display()
+                                                ));
+                                            }
+                                            Err(err) => {
+                                                this.general_notice =
+                                                    Some(format!("创建快捷方式失败：{err:#}"));
+                                            }
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("创建桌面快捷方式"),
+                            ),
                     )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(p.text_muted)
-                            .child(cfg_path),
-                    ),
+                    .when_some(self.general_notice.as_ref(), |el, note| {
+                        el.child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(5.0))
+                                .rounded(px(6.0))
+                                .bg(p.accent_soft)
+                                .text_size(px(11.5))
+                                .text_color(p.accent_text)
+                                .child(note.clone()),
+                        )
+                    }),
             )
     }
 
@@ -3188,12 +4059,12 @@ impl SettingsWindow {
                         .px(px(10.0))
                         .py(px(4.5))
                         .rounded(px(7.0))
-                        .bg(rgba(0xef444422))
+                        .bg(p.danger_soft)
                         .border_1()
-                        .border_color(rgba(0xf8717155))
+                        .border_color(p.danger_border)
                         .text_size(px(11.5))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgba(0xf87171ff))
+                        .text_color(p.danger)
                         .cursor(CursorStyle::PointingHand)
                         .hover(|s| s.opacity(0.88))
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -3228,12 +4099,30 @@ impl SettingsWindow {
                     div()
                         .id("btn-update-check-now")
                         .flex_none()
-                        .px(px(10.5))
-                        .py(px(4.5))
-                        .rounded(px(7.0))
-                        .bg(if is_busy { p.pill_bg } else { p.accent })
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .px(px(11.5))
+                        .py(px(5.0))
+                        .rounded(px(8.0))
+                        .bg(if is_busy {
+                            p.pill_bg.into()
+                        } else {
+                            p.accent_button_bg()
+                        })
+                        .border_1()
+                        .border_color(if is_busy {
+                            p.surface_border
+                        } else {
+                            rgba(0xffffff22).into()
+                        })
+                        .shadow(if is_busy {
+                            vec![]
+                        } else {
+                            p.accent_button_shadows()
+                        })
                         .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(if is_busy {
                             p.text_muted
                         } else {
@@ -3245,11 +4134,21 @@ impl SettingsWindow {
                             CursorStyle::PointingHand
                         })
                         .when(!is_busy, |el| {
-                            el.hover(|s| s.opacity(0.9))
+                            el.hover(|s| s.opacity(0.92))
+                                .active(|s| s.opacity(0.78))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.trigger_update_check(cx);
                                 }))
                         })
+                        .child(icon(
+                            IconKind::Refresh,
+                            11.5,
+                            if is_busy {
+                                p.text_muted
+                            } else {
+                                rgba(0xffffffff).into()
+                            },
+                        ))
                         .child(match &self.update_state {
                             UpdateState::Checking => "正在检查…",
                             UpdateState::Preparing { .. } => "正在准备…",
@@ -3264,10 +4163,11 @@ impl SettingsWindow {
             .w_full()
             .min_w_0()
             .flex_none()
-            .rounded(px(11.0))
-            .bg(p.surface_bg)
+            .rounded(px(12.0))
+            .bg(p.card_bg())
             .border_1()
             .border_color(p.surface_border)
+            .shadow(p.card_shadows())
             .p(px(14.0))
             .flex()
             .flex_col()
@@ -3309,9 +4209,10 @@ impl SettingsWindow {
                                             .bg(p.accent_soft)
                                             .border_1()
                                             .border_color(p.accent_border)
+                                            .font_family("Consolas")
                                             .text_size(px(10.5))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(p.accent)
+                                            .text_color(p.accent_text)
                                             .child(format!("v{CURRENT_VERSION}")),
                                     ),
                             )
@@ -3337,7 +4238,7 @@ impl SettingsWindow {
                         .rounded(px(8.0))
                         .bg(p.accent_soft)
                         .text_size(px(12.0))
-                        .text_color(p.accent)
+                        .text_color(p.accent_text)
                         .child("正在连接 GitHub Releases 检查最新版本…"),
                 );
             }
@@ -3595,7 +4496,7 @@ impl SettingsWindow {
                                     )
                                     .child(
                                         div()
-                                            .text_color(p.accent)
+                                            .text_color(p.accent_text)
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .child(format!("{pct}%")),
                                     ),
@@ -3635,7 +4536,7 @@ impl SettingsWindow {
                         .rounded(px(8.0))
                         .bg(p.accent_soft)
                         .text_size(px(12.0))
-                        .text_color(p.accent)
+                        .text_color(p.accent_text)
                         .child(format!("v{} · {stage_label}", release.version)),
                 );
             }
@@ -3712,16 +4613,16 @@ impl SettingsWindow {
                         .w_full()
                         .p(px(10.0))
                         .rounded(px(8.0))
-                        .bg(rgba(0xef44441c))
+                        .bg(p.danger_soft)
                         .border_1()
-                        .border_color(rgba(0xf8717144))
+                        .border_color(p.danger_border)
                         .flex()
                         .flex_col()
                         .gap(px(7.0))
                         .child(
                             div()
                                 .text_size(px(11.5))
-                                .text_color(rgba(0xf87171ff))
+                                .text_color(p.danger)
                                 .child(format!("更新检查/下载出错：{message}")),
                         )
                         .child(
@@ -3842,17 +4743,25 @@ impl Focusable for SettingsWindow {
 }
 
 impl Render for SettingsWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mode: ThemeMode = self.config.theme_mode();
         let p = KipPalette::for_mode(mode);
 
         let sidebar = self.render_sidebar(&p, cx);
         let content = match self.tab {
-            SettingsTab::Translation => self.render_translation_tab(&p, cx).into_any_element(),
+            SettingsTab::Translation => self
+                .render_translation_tab(&p, window, cx)
+                .into_any_element(),
             SettingsTab::Ocr => self.render_ocr_tab(&p, cx).into_any_element(),
             SettingsTab::Hotkeys => self.render_hotkeys_tab(&p, cx).into_any_element(),
             SettingsTab::General => self.render_general_tab(&p, cx).into_any_element(),
         };
+        let content_panel = div()
+            .w_full()
+            .min_w_0()
+            .p(px(16.0))
+            .child(content)
+            .into_any_element();
 
         div()
             .id("kip-settings-root")
@@ -3870,10 +4779,10 @@ impl Render for SettingsWindow {
             .child(
                 div()
                     .id("settings-titlebar")
-                    .h(px(44.0))
+                    .h(px(46.0))
                     .w_full()
                     .px(px(14.0))
-                    .bg(p.header_bg)
+                    .bg(p.header_gradient())
                     .border_b_1()
                     .border_color(p.divider)
                     .flex()
@@ -3888,22 +4797,30 @@ impl Render for SettingsWindow {
                             .h_full()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(8.5))
                             .window_control_area(WindowControlArea::Drag)
                             .on_mouse_down(MouseButton::Left, |_, window, _| {
                                 window.start_window_move();
                             })
                             .child(
                                 div()
-                                    .w(px(22.0))
-                                    .h(px(22.0))
+                                    .w(px(23.0))
+                                    .h(px(23.0))
                                     .flex_none()
-                                    .rounded(px(6.0))
-                                    .bg(p.accent)
+                                    .rounded(px(7.0))
+                                    .bg(p.brand_mark_bg())
+                                    .border_1()
+                                    .border_color(rgba(0xffffff28))
+                                    .shadow(vec![
+                                        BoxShadow::new(px(0.0), px(1.0), rgba(0xffffff3a).into())
+                                            .inset(),
+                                        BoxShadow::new(px(0.0), px(2.0), p.accent_glow)
+                                            .blur_radius(px(6.0)),
+                                    ])
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_size(px(12.0))
+                                    .text_size(px(12.5))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgba(0xffffffff))
                                     .child("K"),
@@ -3926,15 +4843,15 @@ impl Render for SettingsWindow {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(14.0))
-                            .text_color(p.text_muted)
                             .cursor(CursorStyle::PointingHand)
-                            .hover(|s| s.bg(rgba(0xef444428)).text_color(rgba(0xf87171ff)))
+                            .hover(|s| s.bg(p.danger_soft))
+                            .active(|s| s.opacity(0.75))
+                            .tooltip(kip_tooltip("关闭设置窗口", mode))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(|_, window, _| {
                                 window.remove_window();
                             })
-                            .child("×"),
+                            .child(icon(IconKind::Close, 13.0, p.text_muted)),
                     ),
             )
             // Body: left sidebar + right scrollable content
@@ -3949,12 +4866,13 @@ impl Render for SettingsWindow {
                     .child(
                         div()
                             .id("settings-scroll")
+                            .track_scroll(&self.scroll_handle)
                             .flex_1()
                             .min_h_0()
                             .min_w_0()
                             .h_full()
                             .overflow_y_scroll()
-                            .child(div().w_full().min_w_0().p(px(16.0)).child(content)),
+                            .child(content_panel),
                     ),
             )
     }

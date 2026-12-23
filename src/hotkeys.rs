@@ -319,6 +319,13 @@ fn candidate_pool_for(action: HotkeyAction) -> Vec<HotkeyBinding> {
             HotkeyBinding::new(false, true, false, false, "`"),
             HotkeyBinding::new(true, false, true, false, "K"),
         ],
+        HotkeyAction::SelectionTranslate => vec![
+            HotkeyBinding::new(false, true, false, false, "Q"),
+            HotkeyBinding::new(false, true, false, false, "E"),
+            HotkeyBinding::new(true, true, false, false, "Q"),
+            HotkeyBinding::new(false, true, true, false, "Q"),
+            HotkeyBinding::new(true, false, true, false, "E"),
+        ],
         HotkeyAction::ClipboardTranslate => vec![
             HotkeyBinding::new(false, true, false, false, "D"),
             HotkeyBinding::new(false, true, false, false, "T"),
