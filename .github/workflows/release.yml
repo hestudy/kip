@@ -13,50 +13,167 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build-windows:
-    name: Build Windows x86_64 Release
-    runs-on: windows-latest
+  check-version:
+    name: Verify Release Version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify Cargo.toml version matches git tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag_ver="${GITHUB_REF_NAME#v}"
+          pkg_ver="$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)"/\1/p' Cargo.toml | head -n 1)"
+          if [[ -z "$pkg_ver" ]]; then
+            echo "Could not read version from Cargo.toml" >&2
+            exit 1
+          fi
+          if [[ "$pkg_ver" != "$tag_ver" ]]; then
+            echo "Cargo.toml version ($pkg_ver) does not match tag ($GITHUB_REF_NAME). Update Cargo.toml before tagging to prevent infinite self-update loops." >&2
+            exit 1
+          fi
+          echo "Verified Cargo.toml version $pkg_ver matches tag $GITHUB_REF_NAME"
+
+  build:
+    name: Build ${{ matrix.label }}
+    needs: check-version
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Windows x86_64
+            os: windows-latest
+            platform: windows
+            target: x86_64-pc-windows-msvc
+            artifact: kip-windows-x86_64.zip
+            run_tests: true
+
+          - label: macOS Apple Silicon (aarch64)
+            os: macos-latest
+            platform: macos
+            target: aarch64-apple-darwin
+            artifact: kip-macos-aarch64.tar.gz
+            run_tests: true
+
+          - label: macOS Intel (x86_64)
+            os: macos-latest
+            platform: macos
+            target: x86_64-apple-darwin
+            artifact: kip-macos-x86_64.tar.gz
+            run_tests: false
+
+          - label: Linux x86_64
+            os: ubuntu-latest
+            platform: linux
+            target: x86_64-unknown-linux-gnu
+            artifact: kip-linux-x86_64.tar.gz
+            run_tests: true
+
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
 
-      - name: Verify Cargo.toml version matches git tag
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: pwsh
+      - name: Install Linux GPUI system libraries
+        if: matrix.platform == 'linux'
         run: |
-          $tagVer = "${{ github.ref_name }}".TrimStart('v')
-          $cargoToml = Get-Content "Cargo.toml" -Raw
-          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
-            throw "Could not read version from Cargo.toml"
-          }
-          $pkgVer = $Matches[1]
-          if ($pkgVer -ne $tagVer) {
-            throw "Cargo.toml version ($pkgVer) does not match tag (${{ github.ref_name }}). Update Cargo.toml before tagging to prevent infinite self-update loops."
-          }
+          sudo apt-get update
+          sudo apt-get install -y \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libvulkan-dev libfontconfig1-dev libssl-dev pkg-config
 
       - name: Run unit tests
-        run: cargo test
+        if: matrix.run_tests
+        run: cargo test --target ${{ matrix.target }}
 
-      - name: Build release binary
-        run: cargo build --release
+      - name: Build Windows release binary
+        if: matrix.platform == 'windows'
+        run: cargo build --release --target ${{ matrix.target }}
 
-      - name: Package zip & SHA256SUMS
+      - name: Build macOS release binary
+        if: matrix.platform == 'macos'
+        env:
+          RUSTFLAGS: -C link-arg=-Wl,-rpath,@loader_path
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Build Linux release binary
+        if: matrix.platform == 'linux'
+        env:
+          RUSTFLAGS: -C link-arg=-Wl,-rpath,$ORIGIN
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Package Windows zip
+        if: matrix.platform == 'windows'
         shell: pwsh
         run: |
+          $binDir = "target/${{ matrix.target }}/release"
           $stage = "dist/kip-windows-x86_64"
           New-Item -ItemType Directory -Path $stage -Force | Out-Null
-          Copy-Item "target/release/kip.exe" "$stage/kip.exe"
-          Get-ChildItem "target/release" -Filter "*.dll" -ErrorAction SilentlyContinue | ForEach-Object {
+          Copy-Item "$binDir/kip.exe" "$stage/kip.exe"
+          Get-ChildItem $binDir -Filter "*.dll" -ErrorAction SilentlyContinue | ForEach-Object {
             Copy-Item $_.FullName (Join-Path $stage $_.Name)
           }
-          $zipPath = "dist/kip-windows-x86_64.zip"
-          Compress-Archive -Path "$stage/*" -DestinationPath $zipPath -Force
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/${{ matrix.artifact }}" -Force
 
-          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  kip-windows-x86_64.zip" | Set-Content -Path "dist/SHA256SUMS.txt" -Encoding ASCII
+      - name: Package Unix tar.gz
+        if: matrix.platform != 'windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          bin_dir="target/${{ matrix.target }}/release"
+          stage="dist/stage"
+          mkdir -p "$stage"
+          cp -a "$bin_dir/kip" "$stage/kip"
+          chmod +x "$stage/kip"
+          if [[ "${{ matrix.platform }}" == "macos" ]]; then
+            for lib in "$bin_dir"/*.dylib; do
+              cp -a "$lib" "$stage/"
+            done
+          else
+            for lib in "$bin_dir"/*.so "$bin_dir"/*.so.*; do
+              cp -a "$lib" "$stage/"
+            done
+          fi
+          tar -C "$stage" -czf "dist/${{ matrix.artifact }}" .
+          ls -lh "dist/${{ matrix.artifact }}"
+
+      - name: Upload packaged artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/${{ matrix.artifact }}
+          if-no-files-found: error
+
+  publish:
+    name: Publish Multi-Platform GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate unified SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum kip-* | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          ls -lh
+          cat SHA256SUMS.txt
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -64,5 +181,5 @@ jobs:
         with:
           generate_release_notes: true
           files: |
-            dist/kip-windows-x86_64.zip
+            dist/kip-*
             dist/SHA256SUMS.txt

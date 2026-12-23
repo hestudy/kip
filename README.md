@@ -10,10 +10,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/hestudy/kip/releases/latest">下载最新版 (Windows)</a> ·
+  <a href="https://github.com/hestudy/kip/releases/latest">下载最新版 (Windows / macOS / Linux)</a> ·
   <a href="#核心特性">核心特性</a> ·
   <a href="#默认快捷键">默认快捷键</a> ·
-  <a href="#本地构建">本地构建</a>
+  <a href="#本地构建与验收">本地构建</a>
 </p>
 
 ---
@@ -34,11 +34,18 @@
 
 ---
 
-## 下载与使用（Windows）
+## 下载与使用
 
-1. 前往 [**Releases 页面**](https://github.com/hestudy/kip/releases/latest) 下载 `kip-windows-x86_64.zip`。
-2. 解压至任意有写入权限的目录（例如 `D:\Apps\Kip\`），双击 `kip.exe` 即可使用（无需安装运行环境）。
-3. 可在「**设置 → 通用与外观**」中一键开启 **开机自动启动** 或点击 **创建桌面快捷方式**。
+前往 [**Releases 页面**](https://github.com/hestudy/kip/releases/latest) 下载对应系统的便携运行包（均附带 `SHA256SUMS.txt` 校验并支持内置一键更新）：
+
+| 平台 | 安装包 | 运行方式 |
+| --- | --- | --- |
+| **Windows (x86_64)** | `kip-windows-x86_64.zip` | 解压至任意有写入权限的目录，双击 `kip.exe`（可在设置中一键开启开机自启或创建桌面快捷方式） |
+| **macOS (Apple Silicon)** | `kip-macos-aarch64.tar.gz` | `tar -xzf kip-macos-aarch64.tar.gz && ./kip`（首次运行若遇 Gatekeeper 提示，可在「系统设置 → 隐私与安全性」允许或执行 `xattr -dr com.apple.quarantine ./kip`） |
+| **macOS (Intel)** | `kip-macos-x86_64.tar.gz` | `tar -xzf kip-macos-x86_64.tar.gz && ./kip` |
+| **Linux (x86_64)** | `kip-linux-x86_64.tar.gz` | `tar -xzf kip-linux-x86_64.tar.gz && ./kip`（需系统具备 Vulkan 驱动与 X11/Wayland 桌面环境） |
+
+> 注：Windows 端支持完整原生能力（Win32 多屏抓屏、系统托盘、全局热键、划词翻译、系统原生 OCR）；macOS / Linux 端目前提供便携运行包，支持原生 GPUI 界面、多引擎并发翻译、离线 PP-OCR / 视觉大模型图片拖入识别与内置自更新，其余系统级钩子将持续补齐。
 
 ---
 
