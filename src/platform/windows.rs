@@ -17,7 +17,8 @@ use windows::Win32::Foundation::{
     HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmSetWindowAttribute,
+    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmFlush, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     BI_BITFIELDS, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateBitmap,
@@ -1001,6 +1002,113 @@ pub fn apply_app_window_icon(handle: isize) {
     }
 }
 
+/// Query the true Windows OS build number via `ntdll!RtlGetVersion` (unaffected by manifests).
+pub fn windows_build_number() -> u32 {
+    static BUILD: OnceLock<u32> = OnceLock::new();
+    *BUILD.get_or_init(|| {
+        #[repr(C)]
+        struct OsVersionInfoW {
+            dw_os_version_info_size: u32,
+            dw_major_version: u32,
+            dw_minor_version: u32,
+            dw_build_number: u32,
+            dw_platform_id: u32,
+            sz_csd_version: [u16; 128],
+        }
+        #[link(name = "ntdll")]
+        unsafe extern "system" {
+            fn RtlGetVersion(lp_version_information: *mut OsVersionInfoW) -> i32;
+        }
+        let mut info = OsVersionInfoW {
+            dw_os_version_info_size: std::mem::size_of::<OsVersionInfoW>() as u32,
+            dw_major_version: 0,
+            dw_minor_version: 0,
+            dw_build_number: 0,
+            dw_platform_id: 0,
+            sz_csd_version: [0; 128],
+        };
+        let status = unsafe { RtlGetVersion(&mut info) };
+        if status == 0 { info.dw_build_number } else { 0 }
+    })
+}
+
+/// Only Windows 11 22H2+ (build >= 22621) supports hardware-composited `DWMWA_SYSTEMBACKDROP_TYPE`
+/// without Windows 10's `SetWindowCompositionAttribute(ACCENT_ENABLE_ACRYLICBLURBEHIND)` drag lag
+/// and outer 8px invisible-frame shadow halo.
+pub fn supports_smooth_glass_backdrop() -> bool {
+    windows_build_number() >= 22621
+}
+
+/// Apply native Windows 11 rounded corners, Acrylic system backdrop (DWMSBT_TRANSIENTWINDOW),
+/// and dark/light DWM frame polarity for Liquid Glass windows (safely no-op on Windows 10 builds
+/// that do not expose these attributes).
+pub fn apply_glass_window_chrome(handle: isize, dark_mode: bool) {
+    if handle == 0 {
+        return;
+    }
+    let build = windows_build_number();
+    unsafe {
+        let hwnd = HWND(handle as *mut c_void);
+        let dark: u32 = if dark_mode { 1 } else { 0 };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark as *const u32 as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+        if build >= 22000 {
+            let corner_pref = DWMWCP_ROUND;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &corner_pref as *const _ as *const c_void,
+                std::mem::size_of_val(&corner_pref) as u32,
+            );
+        }
+        if build >= 22621 {
+            // DWMSBT_TRANSIENTWINDOW (3) enables native hardware-composited Win11 Acrylic
+            let acrylic_backdrop: u32 = 3;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                &acrylic_backdrop as *const u32 as *const c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+    }
+}
+
+/// Apply Liquid Glass DWM chrome to every GPUI window (`Zed::Window`) owned by this Kip process,
+/// ensuring both the Main window and Settings window stay synchronized on theme toggle and launch.
+pub fn apply_glass_chrome_to_all_own_windows(dark_mode: bool) {
+    struct Ctx {
+        pid: u32,
+        dark_mode: bool,
+    }
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        unsafe {
+            let ctx = &*(lparam.0 as *const Ctx);
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == ctx.pid {
+                let mut cls = [0u16; 64];
+                let len = GetClassNameW(hwnd, &mut cls);
+                if len > 0 && String::from_utf16_lossy(&cls[..len as usize]) == "Zed::Window" {
+                    apply_glass_window_chrome(hwnd.0 as isize, ctx.dark_mode);
+                }
+            }
+            BOOL(1)
+        }
+    }
+    let ctx = Ctx {
+        pid: unsafe { GetCurrentProcessId() },
+        dark_mode,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&ctx as *const Ctx as isize));
+    }
+}
+
 pub fn get_window_bounds_logical(handle: isize, scale: f32) -> Option<SavedWindowBounds> {
     if handle == 0 {
         return None;
@@ -1840,11 +1948,11 @@ unsafe fn create_kip_tray_icon() -> HICON {
             }
 
             if bg_cov > 0.0 {
-                // Slight vertical gradient from #6366f1 (top) to #4338ca (bottom)
+                // Liquid Glass sky-azure (#52b6ff) to optical cobalt (#2856eb) vertical gradient
                 let t = (y as f32) / (SIZE as f32);
-                let br = 99.0 * (1.0 - t) + 67.0 * t;
-                let bg = 102.0 * (1.0 - t) + 56.0 * t;
-                let bb = 241.0 * (1.0 - t) + 202.0 * t;
+                let br = 82.0 * (1.0 - t) + 40.0 * t;
+                let bg = 182.0 * (1.0 - t) + 86.0 * t;
+                let bb = 255.0 * (1.0 - t) + 235.0 * t;
 
                 let k_mix = (fg_cov / bg_cov).clamp(0.0, 1.0);
                 let r = (br * (1.0 - k_mix) + 255.0 * k_mix).round() as u8;

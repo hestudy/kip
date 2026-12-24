@@ -4,7 +4,8 @@ use std::time::Duration;
 use gpui::{
     AnimationExt, App, BoxShadow, Context, CursorStyle, FocusHandle, Focusable, FontWeight,
     KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels,
-    Point, RenderImage, Window, actions, div, img, prelude::*, px, rgba,
+    Point, RenderImage, Window, actions, div, img, linear_color_stop, linear_gradient, prelude::*,
+    px, rgba,
 };
 
 use crate::platform::CapturedScreen;
@@ -186,16 +187,16 @@ impl CaptureOverlay {
                         let is_hairline_guide = !is_center_cell && (ox == OUT / 2 || oy == OUT / 2);
 
                         if is_center_box_edge {
-                            // Crisp indigo reticle around the exact center pixel (#818cf8 in BGRA)
-                            bgra[o_idx] = 0xF8;
-                            bgra[o_idx + 1] = 0x8C;
-                            bgra[o_idx + 2] = 0x81;
+                            // Crisp crystal-sky reticle around the exact center pixel (#7dd3fc in BGRA)
+                            bgra[o_idx] = 0xFC;
+                            bgra[o_idx + 1] = 0xD3;
+                            bgra[o_idx + 2] = 0x7D;
                             bgra[o_idx + 3] = 0xFF;
                         } else if is_hairline_guide {
                             // Subtle 1px translucent crosshair guide blended with underlying pixel
-                            bgra[o_idx] = ((b as u16 * 3 + 0xF8) / 4) as u8;
-                            bgra[o_idx + 1] = ((g as u16 * 3 + 0x8C) / 4) as u8;
-                            bgra[o_idx + 2] = ((r as u16 * 3 + 0x81) / 4) as u8;
+                            bgra[o_idx] = ((b as u16 * 3 + 0xFC) / 4) as u8;
+                            bgra[o_idx + 1] = ((g as u16 * 3 + 0xD3) / 4) as u8;
+                            bgra[o_idx + 2] = ((r as u16 * 3 + 0x7D) / 4) as u8;
                             bgra[o_idx + 3] = 0xFF;
                         } else {
                             bgra[o_idx] = b;
@@ -313,7 +314,7 @@ impl Render for CaptureOverlay {
             let phys_h = (p_bottom - p_top).round().max(1.0) as u32;
             let bracket_len = 14.0_f32.min(sel_w * 0.45).min(sel_h * 0.45).max(4.0);
             let bracket_thick = 2.5_f32;
-            let bracket_color = rgba(0xa5b4fcff);
+            let bracket_color = rgba(0xbae6fdff);
 
             // Four-piece dim mask so the selected region stays 100% crisp and un-dimmed.
             root = root
@@ -362,10 +363,10 @@ impl Render for CaptureOverlay {
                         .w(px(sel_w))
                         .h(px(sel_h))
                         .border_1()
-                        .border_color(rgba(0x818cf8ee))
+                        .border_color(rgba(0x7dd3fcee))
                         .shadow(vec![
-                            BoxShadow::new(px(0.0), px(0.0), rgba(0x6366f155).into())
-                                .blur_radius(px(12.0)),
+                            BoxShadow::new(px(0.0), px(0.0), rgba(0x38bdf866).into())
+                                .blur_radius(px(14.0)),
                         ])
                         // Top-left L bracket
                         .child(
@@ -456,16 +457,21 @@ impl Render for CaptureOverlay {
                     div()
                         .absolute()
                         .left(px(left.min((vw - 144.0).max(0.0))))
-                        .top(px(if top > 36.0 { top - 32.0 } else { top + 8.0 }))
-                        .px(px(9.0))
-                        .py(px(3.5))
-                        .rounded(px(7.0))
-                        .bg(rgba(0x0e111ae8))
+                        .top(px(if top > 36.0 { top - 34.0 } else { top + 8.0 }))
+                        .px(px(10.5))
+                        .py(px(4.0))
+                        .rounded(px(999.0))
+                        .bg(linear_gradient(
+                            155.0,
+                            linear_color_stop(rgba(0x1f3150d4), 0.0),
+                            linear_color_stop(rgba(0x0b1324d8), 1.0),
+                        ))
                         .border_1()
-                        .border_color(rgba(0xffffff28))
+                        .border_color(rgba(0xe0f2fe48))
                         .shadow(vec![
-                            BoxShadow::new(px(0.0), px(4.0), rgba(0x00000066).into())
-                                .blur_radius(px(12.0)),
+                            BoxShadow::new(px(0.0), px(1.0), rgba(0xffffff42).into()).inset(),
+                            BoxShadow::new(px(0.0), px(6.0), rgba(0x02061270).into())
+                                .blur_radius(px(16.0)),
                         ])
                         .font_family("Consolas")
                         .text_size(px(11.0))
@@ -474,7 +480,7 @@ impl Render for CaptureOverlay {
                         .child(format!("{phys_w} × {phys_h} px")),
                 );
         } else {
-            // Initial full dim + precision crosshair guides + floating HUD pill
+            // Initial full dim + precision crosshair guides + floating Liquid Glass HUD pill
             root = root.child(div().absolute().inset_0().bg(dim));
 
             if let Some(cpos) = self.cursor_pos {
@@ -488,7 +494,7 @@ impl Render for CaptureOverlay {
                             .top(px(cy_f))
                             .w(px(vw))
                             .h(px(1.0))
-                            .bg(rgba(0x818cf840)),
+                            .bg(rgba(0x7dd3fc48)),
                     )
                     .child(
                         div()
@@ -497,7 +503,7 @@ impl Render for CaptureOverlay {
                             .top(px(0.0))
                             .w(px(1.0))
                             .h(px(vh))
-                            .bg(rgba(0x818cf840)),
+                            .bg(rgba(0x7dd3fc48)),
                     );
             }
 
@@ -514,25 +520,30 @@ impl Render for CaptureOverlay {
                             .flex()
                             .items_center()
                             .gap(px(10.0))
-                            .px(px(16.0))
-                            .py(px(8.5))
+                            .px(px(18.0))
+                            .py(px(9.0))
                             .rounded(px(999.0))
-                            .bg(rgba(0x0e111aee))
+                            .bg(linear_gradient(
+                                155.0,
+                                linear_color_stop(rgba(0x223656d6), 0.0),
+                                linear_color_stop(rgba(0x0b1324dc), 1.0),
+                            ))
                             .border_1()
-                            .border_color(rgba(0xffffff28))
+                            .border_color(rgba(0xe0f2fe48))
                             .shadow(vec![
-                                BoxShadow::new(px(0.0), px(1.0), rgba(0xffffff1a).into()).inset(),
-                                BoxShadow::new(px(0.0), px(8.0), rgba(0x00000077).into())
-                                    .blur_radius(px(24.0)),
+                                BoxShadow::new(px(0.0), px(1.5), rgba(0xffffff42).into()).inset(),
+                                BoxShadow::new(px(0.0), px(-1.0), rgba(0x7dd3fc24).into()).inset(),
+                                BoxShadow::new(px(0.0), px(10.0), rgba(0x0206127c).into())
+                                    .blur_radius(px(28.0)),
                             ])
                             .text_size(px(12.5))
-                            .text_color(rgba(0xf3f5f9ff))
+                            .text_color(rgba(0xf4f8ffff))
                             .child(
                                 div()
                                     .w(px(8.0))
                                     .h(px(8.0))
                                     .rounded(px(999.0))
-                                    .bg(rgba(0x34d399ff))
+                                    .bg(rgba(0x3ee6a8ff))
                                     .with_animation(
                                         "capture-hud-dot",
                                         pulse_animation(1100),
@@ -555,7 +566,7 @@ impl Render for CaptureOverlay {
             let phys_cy = p_cy.round() as i32;
             if let Some(loupe) = self.get_or_update_loupe(phys_cx, phys_cy, window) {
                 let loupe_w = 128.0_f32;
-                let loupe_h = 156.0_f32;
+                let loupe_h = 158.0_f32;
                 let lx = if cx_f + 24.0 + loupe_w < vw {
                     cx_f + 24.0
                 } else {
@@ -572,14 +583,19 @@ impl Render for CaptureOverlay {
                         .left(px(lx))
                         .top(px(ly))
                         .w(px(loupe_w))
-                        .rounded(px(10.0))
+                        .rounded(px(14.0))
                         .overflow_hidden()
-                        .bg(rgba(0x0e111af2))
+                        .bg(linear_gradient(
+                            155.0,
+                            linear_color_stop(rgba(0x213454e0), 0.0),
+                            linear_color_stop(rgba(0x0b1324e8), 1.0),
+                        ))
                         .border_1()
-                        .border_color(rgba(0xffffff33))
+                        .border_color(rgba(0xe0f2fe4d))
                         .shadow(vec![
-                            BoxShadow::new(px(0.0), px(10.0), rgba(0x00000088).into())
-                                .blur_radius(px(24.0)),
+                            BoxShadow::new(px(0.0), px(1.5), rgba(0xffffff42).into()).inset(),
+                            BoxShadow::new(px(0.0), px(12.0), rgba(0x0206128c).into())
+                                .blur_radius(px(28.0)),
                         ])
                         .flex()
                         .flex_col()
@@ -589,19 +605,19 @@ impl Render for CaptureOverlay {
                                 .h(px(126.0))
                                 .overflow_hidden()
                                 .border_b_1()
-                                .border_color(rgba(0xffffff18))
+                                .border_color(rgba(0xe0f2fe24))
                                 .child(img(loupe).size_full().object_fit(ObjectFit::Fill)),
                         )
                         .child(
                             div()
-                                .px(px(8.0))
-                                .py(px(5.0))
+                                .px(px(8.5))
+                                .py(px(5.5))
                                 .flex()
                                 .items_center()
                                 .justify_between()
                                 .font_family("Consolas")
                                 .text_size(px(10.5))
-                                .text_color(rgba(0xd1d5dbff))
+                                .text_color(rgba(0xe2edf8ff))
                                 .child(format!(
                                     "{}, {}",
                                     phys_cx + self.screen.origin_x,
@@ -609,12 +625,14 @@ impl Render for CaptureOverlay {
                                 ))
                                 .child(
                                     div()
-                                        .px(px(4.5))
+                                        .px(px(5.5))
                                         .py(px(0.5))
-                                        .rounded(px(4.0))
-                                        .bg(rgba(0x6366f130))
+                                        .rounded(px(999.0))
+                                        .bg(rgba(0x38bdf833))
+                                        .border_1()
+                                        .border_color(rgba(0x7dd3fc55))
                                         .text_size(px(9.5))
-                                        .text_color(rgba(0xa5b4fcff))
+                                        .text_color(rgba(0xbae6fdff))
                                         .child("6×"),
                                 ),
                         ),

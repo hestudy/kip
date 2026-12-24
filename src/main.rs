@@ -107,7 +107,11 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: None,
                 window_decorations: Some(WindowDecorations::Client),
-                window_background: WindowBackgroundAppearance::Opaque,
+                window_background: if headless_smoke {
+                    WindowBackgroundAppearance::Opaque
+                } else {
+                    platform::interactive_window_background()
+                },
                 kind: if headless_smoke {
                     WindowKind::PopUp
                 } else {
@@ -261,6 +265,7 @@ fn run_acceptance_scene(
                             hotkey_manager,
                             ocr_manager,
                             update_manager,
+                            false,
                             false,
                             Box::new(|_, _| {}),
                             Box::new(|_| {}),

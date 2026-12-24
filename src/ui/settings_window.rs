@@ -3,7 +3,8 @@ use std::collections::HashMap;
 use gpui::{
     AnimationExt, AnyElement, App, BoxShadow, Context, CursorStyle, ElementId, Entity, FocusHandle,
     Focusable, FontWeight, KeyDownEvent, MouseButton, ScrollHandle, SharedString, SpringAnimation,
-    Window, WindowControlArea, div, point, prelude::*, px, rgba, transparent_black,
+    Window, WindowControlArea, div, linear_color_stop, linear_gradient, point, prelude::*, px,
+    rgba, transparent_black,
 };
 
 use crate::config::{
@@ -13,7 +14,7 @@ use crate::config::{
 use crate::hotkeys::{ConflictReport, GlobalHotkeyManager};
 use crate::ocr::{DownloadProgress, OCR_MODEL_OPTIONS, OcrManager};
 use crate::platform;
-use crate::theme::{KipPalette, ThemeMode};
+use crate::theme::{KipPalette, ThemeMode, render_liquid_backdrop};
 use crate::translator;
 use crate::ui::icons::{IconKind, icon};
 use crate::ui::motion::{
@@ -66,6 +67,7 @@ pub struct SettingsWindow {
     ocr_manager: OcrManager,
     updater: UpdateManager,
     update_state: UpdateState,
+    live_backdrop: bool,
     on_config_changed: OnConfigChanged,
     on_request_quit: OnRequestQuit,
 
@@ -104,6 +106,7 @@ impl SettingsWindow {
         ocr_manager: OcrManager,
         updater: UpdateManager,
         auto_check_now: bool,
+        live_backdrop: bool,
         on_config_changed: OnConfigChanged,
         on_request_quit: OnRequestQuit,
         window: &mut Window,
@@ -194,6 +197,7 @@ impl SettingsWindow {
             ocr_manager,
             updater,
             update_state: initial_update_state,
+            live_backdrop,
             on_config_changed,
             on_request_quit,
             selected_service_idx: 0,
@@ -607,6 +611,9 @@ impl SettingsWindow {
 
     fn set_theme_dark(&mut self, dark: bool, cx: &mut Context<Self>) {
         self.config.dark_mode = dark;
+        if self.live_backdrop {
+            platform::apply_glass_chrome_to_all_own_windows(dark);
+        }
         let mode = self.config.theme_mode();
         for field in self.all_service_inputs() {
             field.update(cx, |input, cx| input.set_theme_mode(mode, cx));
@@ -742,10 +749,10 @@ impl SettingsWindow {
             div()
                 .id(id)
                 .w_full()
-                .h(px(35.0))
-                .pl(px(14.0))
-                .pr(px(9.5))
-                .rounded(px(8.5))
+                .h(px(36.0))
+                .pl(px(16.0))
+                .pr(px(10.0))
+                .rounded(px(11.0))
                 .bg(if active {
                     p.accent_soft
                 } else {
@@ -756,6 +763,11 @@ impl SettingsWindow {
                     p.accent_border
                 } else {
                     transparent_black()
+                })
+                .when(active, |el| {
+                    el.shadow(vec![
+                        BoxShadow::new(px(0.0), px(1.0), p.specular_top).inset(),
+                    ])
                 })
                 .flex()
                 .items_center()
@@ -865,10 +877,10 @@ impl SettingsWindow {
         );
 
         div()
-            .w(px(168.0))
+            .w(px(172.0))
             .flex_none()
             .h_full()
-            .bg(p.header_bg)
+            .bg(p.sidebar_gradient())
             .border_r_1()
             .border_color(p.divider)
             .p(px(11.0))
@@ -903,27 +915,28 @@ impl SettingsWindow {
                             .child(
                                 div()
                                     .absolute()
-                                    .left(px(5.5))
+                                    .left(px(5.0))
                                     .w(px(3.0))
-                                    .h(px(15.0))
+                                    .h(px(16.0))
                                     .rounded(px(999.0))
                                     .bg(accent_rail)
                                     .with_spring(
                                         "sidebar-active-rail",
                                         SpringAnimation::new(SPRING_SNAPPY).to(active_tab_idx),
-                                        |rail, idx| rail.top(px(10.0 + idx * 39.0)),
+                                        |rail, idx| rail.top(px(10.0 + idx * 40.0)),
                                     ),
                             ),
                     ),
             )
             .child(
                 div()
-                    .px(px(9.0))
-                    .py(px(7.0))
-                    .rounded(px(8.5))
+                    .px(px(10.0))
+                    .py(px(7.5))
+                    .rounded(px(11.0))
                     .bg(p.surface_recessed)
                     .border_1()
                     .border_color(p.divider)
+                    .shadow(p.recessed_shadows())
                     .flex()
                     .items_center()
                     .justify_between()
@@ -985,16 +998,12 @@ impl SettingsWindow {
             .child(
                 div()
                     .w_full()
-                    .px(px(10.0))
-                    .py(px(4.0))
-                    .rounded(px(8.5))
+                    .px(px(11.0))
+                    .py(px(4.5))
+                    .rounded(px(11.0))
                     .bg(p.surface_recessed)
                     .border_1()
-                    .border_color(if focused {
-                        p.accent_border
-                    } else {
-                        p.surface_border
-                    })
+                    .border_color(if focused { p.accent_border } else { p.divider })
                     .shadow(if focused {
                         p.focus_ring_shadows()
                     } else {
@@ -1077,7 +1086,7 @@ impl SettingsWindow {
         let services = &self.config.translation.services;
         let total = services.len();
 
-        // Compact single-row "+ 添加服务" chips (fits all 6 on one clean row!)
+        // Compact single-row "+ 添加服务" liquid glass capsules
         let add_chip = |id: &'static str,
                         label: &'static str,
                         maker: fn() -> TranslationServiceConfig,
@@ -1087,12 +1096,13 @@ impl SettingsWindow {
                 .flex()
                 .items_center()
                 .gap(px(4.0))
-                .px(px(8.0))
+                .px(px(9.5))
                 .py(px(4.5))
-                .rounded(px(7.5))
-                .bg(p.surface_recessed)
+                .rounded(px(999.0))
+                .bg(p.glass_pill_bg())
                 .border_1()
-                .border_color(p.surface_border)
+                .border_color(p.pill_border)
+                .shadow(p.glass_pill_shadows())
                 .text_size(px(11.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(p.text_secondary)
@@ -1194,9 +1204,9 @@ impl SettingsWindow {
                 div()
                     .w_full()
                     .min_w_0()
-                    .px(px(10.0))
-                    .py(px(7.5))
-                    .rounded(px(9.0))
+                    .px(px(11.0))
+                    .py(px(8.0))
+                    .rounded(px(12.0))
                     .bg(if selected {
                         p.accent_soft
                     } else {
@@ -1204,6 +1214,11 @@ impl SettingsWindow {
                     })
                     .border_1()
                     .border_color(if selected { p.accent_border } else { p.divider })
+                    .shadow(if selected {
+                        vec![BoxShadow::new(px(0.0), px(1.0), p.specular_top).inset()]
+                    } else {
+                        p.recessed_shadows()
+                    })
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1231,9 +1246,9 @@ impl SettingsWindow {
                             .child(
                                 div()
                                     .flex_none()
-                                    .px(px(5.5))
+                                    .px(px(6.5))
                                     .py(px(1.5))
-                                    .rounded(px(5.0))
+                                    .rounded(px(999.0))
                                     .bg(badge_bg)
                                     .border_1()
                                     .border_color(badge_border)
@@ -1262,10 +1277,12 @@ impl SettingsWindow {
                             .child(
                                 div()
                                     .flex_none()
-                                    .px(px(6.0))
+                                    .px(px(7.0))
                                     .py(px(1.5))
-                                    .rounded(px(5.0))
-                                    .bg(p.pill_bg)
+                                    .rounded(px(999.0))
+                                    .bg(p.glass_pill_bg())
+                                    .border_1()
+                                    .border_color(p.pill_border)
                                     .text_size(px(10.0))
                                     .text_color(p.text_muted)
                                     .child(svc.scope.label()),
@@ -1301,14 +1318,17 @@ impl SettingsWindow {
                             .child(
                                 div()
                                     .id(SharedString::from(format!("svc-up-{idx}")))
-                                    .w(px(22.0))
-                                    .h(px(22.0))
-                                    .rounded(px(6.0))
-                                    .bg(p.pill_bg)
+                                    .w(px(23.0))
+                                    .h(px(23.0))
+                                    .rounded(px(999.0))
+                                    .bg(p.glass_pill_bg())
+                                    .border_1()
+                                    .border_color(p.pill_border)
+                                    .shadow(p.glass_pill_shadows())
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .opacity(if can_up { 1.0 } else { 0.32 })
+                                    .opacity(if can_up { 1.0 } else { 0.45 })
                                     .cursor(if can_up {
                                         CursorStyle::PointingHand
                                     } else {
@@ -1327,14 +1347,17 @@ impl SettingsWindow {
                             .child(
                                 div()
                                     .id(SharedString::from(format!("svc-dn-{idx}")))
-                                    .w(px(22.0))
-                                    .h(px(22.0))
-                                    .rounded(px(6.0))
-                                    .bg(p.pill_bg)
+                                    .w(px(23.0))
+                                    .h(px(23.0))
+                                    .rounded(px(999.0))
+                                    .bg(p.glass_pill_bg())
+                                    .border_1()
+                                    .border_color(p.pill_border)
+                                    .shadow(p.glass_pill_shadows())
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .opacity(if can_dn { 1.0 } else { 0.32 })
+                                    .opacity(if can_dn { 1.0 } else { 0.45 })
                                     .cursor(if can_dn {
                                         CursorStyle::PointingHand
                                     } else {
@@ -1353,15 +1376,18 @@ impl SettingsWindow {
                             .child(
                                 div()
                                     .id(SharedString::from(format!("svc-del-{idx}")))
-                                    .w(px(22.0))
-                                    .h(px(22.0))
-                                    .rounded(px(6.0))
-                                    .bg(p.pill_bg)
+                                    .w(px(23.0))
+                                    .h(px(23.0))
+                                    .rounded(px(999.0))
+                                    .bg(p.glass_pill_bg())
+                                    .border_1()
+                                    .border_color(p.pill_border)
+                                    .shadow(p.glass_pill_shadows())
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .cursor(CursorStyle::PointingHand)
-                                    .hover(|s| s.bg(p.danger_soft))
+                                    .hover(|s| s.bg(p.danger_soft).border_color(p.danger_border))
                                     .tooltip(kip_tooltip("删除此服务", mode))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.delete_service(idx, window, cx);
@@ -1383,16 +1409,21 @@ impl SettingsWindow {
                 scope_chips.push(
                     div()
                         .id(SharedString::from(format!("scope-{}-{:?}", sel_idx, sc)))
-                        .px(px(9.0))
+                        .px(px(10.5))
                         .py(px(4.0))
-                        .rounded(px(6.5))
-                        .bg(if active { p.surface_bg } else { transparent_black() })
+                        .rounded(px(999.0))
+                        .bg(if active {
+                            p.glass_pill_bg()
+                        } else {
+                            transparent_black().into()
+                        })
                         .border_1()
                         .border_color(if active {
-                            p.surface_border_strong
+                            p.pill_border
                         } else {
                             transparent_black()
                         })
+                        .when(active, |el| el.shadow(p.glass_pill_shadows()))
                         .text_size(px(11.5))
                         .font_weight(if active {
                             FontWeight::SEMIBOLD
@@ -1430,12 +1461,12 @@ impl SettingsWindow {
             let mut panel = div()
                 .w_full()
                 .min_w_0()
-                .rounded(px(12.0))
+                .rounded(px(16.0))
                 .bg(p.card_bg())
                 .border_1()
                 .border_color(p.surface_border)
                 .shadow(p.card_shadows())
-                .p(px(14.0))
+                .p(px(15.0))
                 .flex()
                 .flex_col()
                 .gap(px(11.0))
@@ -1503,11 +1534,12 @@ impl SettingsWindow {
                         )
                         .child(
                             div()
-                                .p(px(2.5))
-                                .rounded(px(8.5))
+                                .p(px(3.0))
+                                .rounded(px(999.0))
                                 .bg(p.surface_recessed)
                                 .border_1()
                                 .border_color(p.divider)
+                                .shadow(p.recessed_shadows())
                                 .flex()
                                 .items_center()
                                 .gap(px(2.0))
@@ -1519,12 +1551,13 @@ impl SettingsWindow {
                 ServiceKind::YoudaoDict => {
                     panel = panel.child(
                         div()
-                            .px(px(10.5))
-                            .py(px(8.5))
-                            .rounded(px(8.5))
+                            .px(px(11.0))
+                            .py(px(9.0))
+                            .rounded(px(12.0))
                             .bg(p.surface_recessed)
                             .border_1()
                             .border_color(p.divider)
+                            .shadow(p.recessed_shadows())
                             .text_size(px(11.5))
                             .line_height(px(18.0))
                             .text_color(p.text_secondary)
@@ -1534,12 +1567,13 @@ impl SettingsWindow {
                 ServiceKind::BingFree => {
                     panel = panel.child(
                         div()
-                            .px(px(10.5))
-                            .py(px(8.5))
-                            .rounded(px(8.5))
+                            .px(px(11.0))
+                            .py(px(9.0))
+                            .rounded(px(12.0))
                             .bg(p.surface_recessed)
                             .border_1()
                             .border_color(p.divider)
+                            .shadow(p.recessed_shadows())
                             .text_size(px(11.5))
                             .line_height(px(18.0))
                             .text_color(p.text_secondary)
@@ -1549,12 +1583,13 @@ impl SettingsWindow {
                 ServiceKind::GoogleFree => {
                     panel = panel.child(
                         div()
-                            .px(px(10.5))
-                            .py(px(8.5))
-                            .rounded(px(8.5))
+                            .px(px(11.0))
+                            .py(px(9.0))
+                            .rounded(px(12.0))
                             .bg(p.surface_recessed)
                             .border_1()
                             .border_color(p.divider)
+                            .shadow(p.recessed_shadows())
                             .text_size(px(11.5))
                             .line_height(px(18.0))
                             .text_color(p.text_secondary)
@@ -1887,12 +1922,12 @@ impl SettingsWindow {
                                 .flex()
                                 .items_center()
                                 .gap(px(5.0))
-                                .px(px(12.0))
-                                .py(px(5.5))
-                                .rounded(px(8.0))
+                                .px(px(14.0))
+                                .py(px(6.0))
+                                .rounded(px(999.0))
                                 .bg(p.accent_button_bg())
                                 .border_1()
-                                .border_color(rgba(0xffffff22))
+                                .border_color(rgba(0xffffff4c))
                                 .shadow(p.accent_button_shadows())
                                 .text_size(px(12.0))
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -1921,15 +1956,15 @@ impl SettingsWindow {
                 div()
                     .w_full()
                     .min_w_0()
-                    .rounded(px(12.0))
+                    .rounded(px(16.0))
                     .bg(p.card_bg())
                     .border_1()
                     .border_color(p.surface_border)
                     .shadow(p.card_shadows())
-                    .p(px(13.0))
+                    .p(px(14.0))
                     .flex()
                     .flex_col()
-                    .gap(px(9.0))
+                    .gap(px(9.5))
                     .child(
                         div()
                             .flex()
@@ -1992,12 +2027,13 @@ impl SettingsWindow {
                     chips.push(
                         div()
                             .id(SharedString::from(format!("warn-sug-{}-{i}", action.id())))
-                            .px(px(7.5))
+                            .px(px(8.5))
                             .py(px(2.5))
-                            .rounded(px(6.0))
-                            .bg(p.window_bg)
+                            .rounded(px(999.0))
+                            .bg(p.glass_pill_bg())
                             .border_1()
-                            .border_color(p.surface_border)
+                            .border_color(p.pill_border)
+                            .shadow(p.glass_pill_shadows())
                             .text_size(px(11.0))
                             .text_color(p.text_primary)
                             .cursor(CursorStyle::PointingHand)
@@ -2061,12 +2097,13 @@ impl SettingsWindow {
                     chips.push(
                         div()
                             .id(SharedString::from(format!("int-sug-{}-{i}", action.id())))
-                            .px(px(7.5))
+                            .px(px(8.5))
                             .py(px(2.5))
-                            .rounded(px(6.0))
-                            .bg(p.window_bg)
+                            .rounded(px(999.0))
+                            .bg(p.glass_pill_bg())
                             .border_1()
-                            .border_color(p.surface_border)
+                            .border_color(p.pill_border)
+                            .shadow(p.glass_pill_shadows())
                             .text_size(px(11.0))
                             .text_color(p.text_primary)
                             .cursor(CursorStyle::PointingHand)
@@ -2395,7 +2432,7 @@ impl SettingsWindow {
                 div()
                     .w_full()
                     .min_w_0()
-                    .rounded(px(12.0))
+                    .rounded(px(15.0))
                     .bg(p.card_bg())
                     .border_1()
                     .border_color(if is_recording {
@@ -2489,14 +2526,14 @@ impl SettingsWindow {
                                         div()
                                             .id(SharedString::from(format!("rec-{}", action.id())))
                                             .when(!is_recording, |el| {
-                                                el.min_w(px(124.0)).justify_center()
+                                                el.min_w(px(156.0)).justify_center()
                                             })
                                             .flex()
                                             .items_center()
                                             .gap(px(6.0))
-                                            .px(px(11.0))
+                                            .px(px(13.0))
                                             .py(px(5.5))
-                                            .rounded(px(8.0))
+                                            .rounded(px(999.0))
                                             .bg(if is_recording {
                                                 p.accent_soft
                                             } else {
@@ -2558,15 +2595,21 @@ impl SettingsWindow {
                                                     "clr-{}",
                                                     action.id()
                                                 )))
-                                                .w(px(26.0))
-                                                .h(px(26.0))
-                                                .rounded(px(7.5))
-                                                .bg(p.pill_bg)
+                                                .w(px(27.0))
+                                                .h(px(27.0))
+                                                .rounded(px(999.0))
+                                                .bg(p.glass_pill_bg())
+                                                .border_1()
+                                                .border_color(p.pill_border)
+                                                .shadow(p.glass_pill_shadows())
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
                                                 .cursor(CursorStyle::PointingHand)
-                                                .hover(|s| s.bg(p.danger_soft))
+                                                .hover(|s| {
+                                                    s.bg(p.danger_soft)
+                                                        .border_color(p.danger_border)
+                                                })
                                                 .active(|s| s.opacity(0.78))
                                                 .tooltip(kip_tooltip("清除快捷键", p.mode))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -2594,7 +2637,7 @@ impl SettingsWindow {
                 div()
                     .w_full()
                     .min_w_0()
-                    .rounded(px(12.0))
+                    .rounded(px(16.0))
                     .bg(p.card_bg())
                     .border_1()
                     .border_color(if total_conflicts > 0 {
@@ -2605,7 +2648,7 @@ impl SettingsWindow {
                         p.success_border
                     })
                     .shadow(p.card_shadows())
-                    .p(px(13.0))
+                    .p(px(14.0))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -2619,10 +2662,10 @@ impl SettingsWindow {
                             .gap(px(10.0))
                             .child(
                                 div()
-                                    .w(px(32.0))
-                                    .h(px(32.0))
+                                    .w(px(34.0))
+                                    .h(px(34.0))
                                     .flex_none()
-                                    .rounded(px(9.0))
+                                    .rounded(px(999.0))
                                     .bg(if total_conflicts > 0 {
                                         p.danger_soft
                                     } else if total_warnings > 0 {
@@ -2630,6 +2673,17 @@ impl SettingsWindow {
                                     } else {
                                         p.success_soft
                                     })
+                                    .border_1()
+                                    .border_color(if total_conflicts > 0 {
+                                        p.danger_border
+                                    } else if total_warnings > 0 {
+                                        p.warning_border
+                                    } else {
+                                        p.success_border
+                                    })
+                                    .shadow(vec![
+                                        BoxShadow::new(px(0.0), px(1.0), p.specular_top).inset(),
+                                    ])
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -2695,12 +2749,13 @@ impl SettingsWindow {
                                     .flex()
                                     .items_center()
                                     .gap(px(4.5))
-                                    .px(px(9.5))
+                                    .px(px(11.0))
                                     .py(px(5.5))
-                                    .rounded(px(7.5))
+                                    .rounded(px(999.0))
                                     .bg(p.accent_soft)
                                     .border_1()
                                     .border_color(p.accent_border)
+                                    .shadow(p.glass_pill_shadows())
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(p.accent_text)
@@ -2717,12 +2772,13 @@ impl SettingsWindow {
                             .child(
                                 div()
                                     .id("btn-reset-hotkeys")
-                                    .px(px(9.5))
+                                    .px(px(11.0))
                                     .py(px(5.5))
-                                    .rounded(px(7.5))
-                                    .bg(p.pill_bg)
+                                    .rounded(px(999.0))
+                                    .bg(p.glass_pill_bg())
                                     .border_1()
-                                    .border_color(p.surface_border)
+                                    .border_color(p.pill_border)
+                                    .shadow(p.glass_pill_shadows())
                                     .text_size(px(11.5))
                                     .text_color(p.text_secondary)
                                     .cursor(CursorStyle::PointingHand)
@@ -2758,8 +2814,8 @@ impl SettingsWindow {
                 .id(id)
                 .flex_1()
                 .min_w_0()
-                .p(px(11.0))
-                .rounded(px(10.0))
+                .p(px(12.0))
+                .rounded(px(13.0))
                 .bg(if selected {
                     p.accent_soft
                 } else {
@@ -2767,6 +2823,11 @@ impl SettingsWindow {
                 })
                 .border_1()
                 .border_color(if selected { p.accent } else { p.divider })
+                .shadow(if selected {
+                    vec![BoxShadow::new(px(0.0), px(1.0), p.specular_top).inset()]
+                } else {
+                    p.recessed_shadows()
+                })
                 .cursor(CursorStyle::PointingHand)
                 .hover(|s| {
                     if selected {
@@ -2874,8 +2935,8 @@ impl SettingsWindow {
                 div()
                     .w_full()
                     .min_w_0()
-                    .p(px(10.5))
-                    .rounded(px(9.5))
+                    .p(px(11.0))
+                    .rounded(px(12.0))
                     .bg(if model_active {
                         p.accent_soft
                     } else {
@@ -2887,6 +2948,7 @@ impl SettingsWindow {
                     } else {
                         p.divider
                     })
+                    .shadow(p.recessed_shadows())
                     .flex()
                     .items_center()
                     .justify_between()
@@ -2936,7 +2998,7 @@ impl SettingsWindow {
                                             .border_color(if st.ready {
                                                 p.success_border
                                             } else {
-                                                transparent_black()
+                                                p.pill_border
                                             })
                                             .text_size(px(10.0))
                                             .text_color(if st.ready {
@@ -2984,12 +3046,13 @@ impl SettingsWindow {
                                         .flex()
                                         .items_center()
                                         .gap(px(4.5))
-                                        .px(px(10.0))
+                                        .px(px(11.5))
                                         .py(px(5.0))
-                                        .rounded(px(7.5))
+                                        .rounded(px(999.0))
                                         .bg(p.accent_soft)
                                         .border_1()
                                         .border_color(p.accent_border)
+                                        .shadow(p.glass_pill_shadows())
                                         .text_size(px(11.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(p.accent_text)
@@ -3014,20 +3077,21 @@ impl SettingsWindow {
                                 el.child(
                                     div()
                                         .id(SharedString::from(format!("use-{opt_id}")))
-                                        .px(px(9.5))
+                                        .px(px(11.0))
                                         .py(px(4.5))
-                                        .rounded(px(7.5))
+                                        .rounded(px(999.0))
                                         .bg(if model_active {
-                                            p.success_soft
+                                            p.success_soft.into()
                                         } else {
-                                            p.surface_bg
+                                            p.glass_pill_bg()
                                         })
                                         .border_1()
                                         .border_color(if model_active {
                                             p.success_border
                                         } else {
-                                            p.surface_border
+                                            p.pill_border
                                         })
+                                        .shadow(p.glass_pill_shadows())
                                         .text_size(px(11.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(if model_active {
@@ -3047,15 +3111,20 @@ impl SettingsWindow {
                                 .child(
                                     div()
                                         .id(SharedString::from(format!("del-{opt_id}")))
-                                        .w(px(26.0))
-                                        .h(px(26.0))
-                                        .rounded(px(7.5))
-                                        .bg(p.pill_bg)
+                                        .w(px(27.0))
+                                        .h(px(27.0))
+                                        .rounded(px(999.0))
+                                        .bg(p.glass_pill_bg())
+                                        .border_1()
+                                        .border_color(p.pill_border)
+                                        .shadow(p.glass_pill_shadows())
                                         .flex()
                                         .items_center()
                                         .justify_center()
                                         .cursor(CursorStyle::PointingHand)
-                                        .hover(|s| s.bg(p.danger_soft))
+                                        .hover(|s| {
+                                            s.bg(p.danger_soft).border_color(p.danger_border)
+                                        })
                                         .tooltip(kip_tooltip("删除本地模型文件", p.mode))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             let _ = this.ocr_manager.delete_local_model(opt_id);
@@ -3123,16 +3192,21 @@ impl SettingsWindow {
             idle_chips.push(
                 div()
                     .id(SharedString::from(format!("idle-{mins}")))
-                    .px(px(8.5))
-                    .py(px(3.5))
-                    .rounded(px(7.0))
-                    .bg(if active { p.accent_soft } else { p.pill_bg })
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded(px(999.0))
+                    .bg(if active {
+                        p.accent_soft.into()
+                    } else {
+                        p.glass_pill_bg()
+                    })
                     .border_1()
                     .border_color(if active {
                         p.accent_border
                     } else {
-                        transparent_black()
+                        p.pill_border
                     })
+                    .shadow(p.glass_pill_shadows())
                     .text_size(px(11.5))
                     .text_color(if active {
                         p.accent_text
@@ -3174,7 +3248,7 @@ impl SettingsWindow {
                 div()
                     .w_full()
                     .min_w_0()
-                    .rounded(px(12.0))
+                    .rounded(px(16.0))
                     .bg(p.card_bg())
                     .border_1()
                     .border_color(p.surface_border)
@@ -3205,7 +3279,7 @@ impl SettingsWindow {
                 div()
                     .w_full()
                     .min_w_0()
-                    .rounded(px(12.0))
+                    .rounded(px(16.0))
                     .bg(p.card_bg())
                     .border_1()
                     .border_color(p.surface_border)
@@ -3241,7 +3315,7 @@ impl SettingsWindow {
                 div()
                     .w_full()
                     .min_w_0()
-                    .rounded(px(12.0))
+                    .rounded(px(16.0))
                     .bg(p.card_bg())
                     .border_1()
                     .border_color(p.surface_border)
@@ -3456,7 +3530,7 @@ impl SettingsWindow {
             .child(update_card)
             .child(
                 div()
-                    .rounded(px(12.0))
+                    .rounded(px(16.0))
                     .bg(p.card_bg())
                     .border_1()
                     .border_color(p.surface_border)
@@ -3482,14 +3556,22 @@ impl SettingsWindow {
                                     .flex_1()
                                     .min_w_0()
                                     .p(px(11.0))
-                                    .rounded(px(10.0))
+                                    .rounded(px(13.0))
                                     .bg(if dark {
                                         p.accent_soft
                                     } else {
                                         p.surface_recessed
                                     })
                                     .border_1()
-                                    .border_color(if dark { p.accent } else { p.divider })
+                                    .border_color(if dark { p.accent_border } else { p.divider })
+                                    .shadow(if dark {
+                                        vec![
+                                            BoxShadow::new(px(0.0), px(1.2), p.specular_top)
+                                                .inset(),
+                                        ]
+                                    } else {
+                                        p.recessed_shadows()
+                                    })
                                     .cursor(CursorStyle::PointingHand)
                                     .hover(|s| {
                                         if dark {
@@ -3504,25 +3586,30 @@ impl SettingsWindow {
                                     .flex()
                                     .flex_col()
                                     .gap(px(8.0))
-                                    // Miniature Obsidian window mockup
+                                    // Miniature Liquid Dark glass window mockup
                                     .child(
                                         div()
+                                            .relative()
                                             .w_full()
-                                            .h(px(46.0))
-                                            .rounded(px(7.0))
-                                            .bg(rgba(0x0d0f15ff))
+                                            .h(px(48.0))
+                                            .rounded(px(9.0))
+                                            .bg(linear_gradient(
+                                                145.0,
+                                                linear_color_stop(rgba(0x132645ff), 0.0),
+                                                linear_color_stop(rgba(0x091020ff), 1.0),
+                                            ))
                                             .border_1()
-                                            .border_color(rgba(0xffffff1a))
+                                            .border_color(rgba(0xe0f2fe33))
                                             .overflow_hidden()
                                             .flex()
                                             .flex_col()
                                             .child(
                                                 div()
-                                                    .h(px(12.0))
+                                                    .h(px(13.0))
                                                     .px(px(6.0))
-                                                    .bg(rgba(0x141822ff))
+                                                    .bg(rgba(0x213557a8))
                                                     .border_b_1()
-                                                    .border_color(rgba(0xffffff10))
+                                                    .border_color(rgba(0xffffff1a))
                                                     .flex()
                                                     .items_center()
                                                     .justify_between()
@@ -3530,15 +3617,15 @@ impl SettingsWindow {
                                                         div()
                                                             .w(px(7.0))
                                                             .h(px(7.0))
-                                                            .rounded(px(2.0))
-                                                            .bg(rgba(0x6366f1ff)),
+                                                            .rounded(px(2.5))
+                                                            .bg(rgba(0x52a8ffff)),
                                                     )
                                                     .child(
                                                         div()
                                                             .w(px(24.0))
-                                                            .h(px(4.0))
-                                                            .rounded(px(2.0))
-                                                            .bg(rgba(0xffffff1c)),
+                                                            .h(px(4.5))
+                                                            .rounded(px(999.0))
+                                                            .bg(rgba(0xffffff28)),
                                                     ),
                                             )
                                             .child(
@@ -3552,17 +3639,19 @@ impl SettingsWindow {
                                                         div()
                                                             .w_full()
                                                             .h(px(11.0))
-                                                            .rounded(px(3.5))
-                                                            .bg(rgba(0x181d29ff))
+                                                            .rounded(px(4.5))
+                                                            .bg(rgba(0x23385bb0))
                                                             .border_1()
-                                                            .border_color(rgba(0x818cf844)),
+                                                            .border_color(rgba(0x93c5fd5c)),
                                                     )
                                                     .child(
                                                         div()
                                                             .w(gpui::relative(0.72))
                                                             .h(px(9.0))
-                                                            .rounded(px(3.5))
-                                                            .bg(rgba(0x181d29ff)),
+                                                            .rounded(px(4.5))
+                                                            .bg(rgba(0x1b2c49a8))
+                                                            .border_1()
+                                                            .border_color(rgba(0xffffff1f)),
                                                     ),
                                             ),
                                     )
@@ -3580,7 +3669,7 @@ impl SettingsWindow {
                                                     } else {
                                                         p.text_primary
                                                     })
-                                                    .child("深色 · Obsidian"),
+                                                    .child("深色 · 液态暗镜"),
                                             )
                                             .when(dark, |el| {
                                                 el.child(icon(IconKind::Check, 13.0, p.accent_text))
@@ -3594,7 +3683,7 @@ impl SettingsWindow {
                                             } else {
                                                 p.text_muted
                                             })
-                                            .child("高对比微光描边，夜间阅读更柔和"),
+                                            .child("深海磨砂玻璃与微光折射描边，夜间柔和"),
                                     ),
                             )
                             .child(
@@ -3603,14 +3692,22 @@ impl SettingsWindow {
                                     .flex_1()
                                     .min_w_0()
                                     .p(px(11.0))
-                                    .rounded(px(10.0))
+                                    .rounded(px(13.0))
                                     .bg(if !dark {
                                         p.accent_soft
                                     } else {
                                         p.surface_recessed
                                     })
                                     .border_1()
-                                    .border_color(if !dark { p.accent } else { p.divider })
+                                    .border_color(if !dark { p.accent_border } else { p.divider })
+                                    .shadow(if !dark {
+                                        vec![
+                                            BoxShadow::new(px(0.0), px(1.2), p.specular_top)
+                                                .inset(),
+                                        ]
+                                    } else {
+                                        p.recessed_shadows()
+                                    })
                                     .cursor(CursorStyle::PointingHand)
                                     .hover(|s| {
                                         if !dark {
@@ -3625,25 +3722,37 @@ impl SettingsWindow {
                                     .flex()
                                     .flex_col()
                                     .gap(px(8.0))
-                                    // Miniature Porcelain window mockup
+                                    // Miniature Liquid Light crystal glass window mockup
                                     .child(
                                         div()
                                             .w_full()
-                                            .h(px(46.0))
-                                            .rounded(px(7.0))
-                                            .bg(rgba(0xe7ecf4ff))
+                                            .h(px(48.0))
+                                            .rounded(px(9.0))
+                                            .bg(linear_gradient(
+                                                145.0,
+                                                linear_color_stop(rgba(0xc6defdff), 0.0),
+                                                linear_color_stop(rgba(0xe7effcff), 1.0),
+                                            ))
                                             .border_1()
-                                            .border_color(rgba(0x0f172a22))
+                                            .border_color(rgba(0x1e3a5f28))
+                                            .shadow(vec![
+                                                BoxShadow::new(
+                                                    px(0.0),
+                                                    px(1.5),
+                                                    rgba(0x14306018).into(),
+                                                )
+                                                .blur_radius(px(4.0)),
+                                            ])
                                             .overflow_hidden()
                                             .flex()
                                             .flex_col()
                                             .child(
                                                 div()
-                                                    .h(px(12.0))
+                                                    .h(px(13.0))
                                                     .px(px(6.0))
-                                                    .bg(rgba(0xffffffff))
+                                                    .bg(rgba(0xffffffcc))
                                                     .border_b_1()
-                                                    .border_color(rgba(0x0f172a18))
+                                                    .border_color(rgba(0x1e3a5f18))
                                                     .flex()
                                                     .items_center()
                                                     .justify_between()
@@ -3651,15 +3760,15 @@ impl SettingsWindow {
                                                         div()
                                                             .w(px(7.0))
                                                             .h(px(7.0))
-                                                            .rounded(px(2.0))
-                                                            .bg(rgba(0x4f46e5ff)),
+                                                            .rounded(px(2.5))
+                                                            .bg(rgba(0x3b82f6ff)),
                                                     )
                                                     .child(
                                                         div()
                                                             .w(px(24.0))
-                                                            .h(px(4.0))
-                                                            .rounded(px(2.0))
-                                                            .bg(rgba(0x0f172a20)),
+                                                            .h(px(4.5))
+                                                            .rounded(px(999.0))
+                                                            .bg(rgba(0x1e3a5f22)),
                                                     ),
                                             )
                                             .child(
@@ -3673,25 +3782,25 @@ impl SettingsWindow {
                                                         div()
                                                             .w_full()
                                                             .h(px(11.0))
-                                                            .rounded(px(3.5))
-                                                            .bg(rgba(0xffffffff))
+                                                            .rounded(px(4.5))
+                                                            .bg(rgba(0xffffffe8))
                                                             .border_1()
-                                                            .border_color(rgba(0x4f46e548))
+                                                            .border_color(rgba(0x2563eb6e))
                                                             .shadow(vec![BoxShadow::new(
                                                                 px(0.0),
                                                                 px(1.0),
-                                                                rgba(0x0f172a12).into(),
+                                                                rgba(0x14306024).into(),
                                                             )
-                                                            .blur_radius(px(2.0))]),
+                                                            .blur_radius(px(3.0))]),
                                                     )
                                                     .child(
                                                         div()
                                                             .w(gpui::relative(0.72))
                                                             .h(px(9.0))
-                                                            .rounded(px(3.5))
-                                                            .bg(rgba(0xffffffff))
+                                                            .rounded(px(4.5))
+                                                            .bg(rgba(0xffffffdc))
                                                             .border_1()
-                                                            .border_color(rgba(0x0f172a18)),
+                                                            .border_color(rgba(0x18346433)),
                                                     ),
                                             ),
                                     )
@@ -3709,7 +3818,7 @@ impl SettingsWindow {
                                                     } else {
                                                         p.text_primary
                                                     })
-                                                    .child("浅色 · Porcelain"),
+                                                    .child("浅色 · 冰晶玻璃"),
                                             )
                                             .when(!dark, |el| {
                                                 el.child(icon(IconKind::Check, 13.0, p.accent_text))
@@ -3723,14 +3832,14 @@ impl SettingsWindow {
                                             } else {
                                                 p.text_muted
                                             })
-                                            .child("清透暖瓷质感，日间阅读明亮通透"),
+                                            .child("冰晶磨砂与通透高光层次，日间清澈"),
                                     ),
                             ),
                     ),
             )
             .child(
                 div()
-                    .rounded(px(12.0))
+                    .rounded(px(16.0))
                     .bg(p.card_bg())
                     .border_1()
                     .border_color(p.surface_border)
@@ -3918,7 +4027,7 @@ impl SettingsWindow {
             )
             .child(
                 div()
-                    .rounded(px(12.0))
+                    .rounded(px(16.0))
                     .bg(p.card_bg())
                     .border_1()
                     .border_color(p.surface_border)
@@ -3960,12 +4069,13 @@ impl SettingsWindow {
                                 div()
                                     .id("btn-create-shortcut")
                                     .flex_none()
-                                    .px(px(10.0))
+                                    .px(px(11.5))
                                     .py(px(5.0))
-                                    .rounded(px(7.0))
-                                    .bg(p.pill_bg)
+                                    .rounded(px(999.0))
+                                    .bg(p.glass_pill_bg())
                                     .border_1()
-                                    .border_color(p.surface_border)
+                                    .border_color(p.pill_border)
+                                    .shadow(p.glass_pill_shadows())
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(p.text_primary)
@@ -4102,9 +4212,9 @@ impl SettingsWindow {
                         .flex()
                         .items_center()
                         .gap(px(5.0))
-                        .px(px(11.5))
-                        .py(px(5.0))
-                        .rounded(px(8.0))
+                        .px(px(13.5))
+                        .py(px(5.5))
+                        .rounded(px(999.0))
                         .bg(if is_busy {
                             p.pill_bg.into()
                         } else {
@@ -4114,7 +4224,7 @@ impl SettingsWindow {
                         .border_color(if is_busy {
                             p.surface_border
                         } else {
-                            rgba(0xffffff22).into()
+                            rgba(0xffffff4c).into()
                         })
                         .shadow(if is_busy {
                             vec![]
@@ -4163,7 +4273,7 @@ impl SettingsWindow {
             .w_full()
             .min_w_0()
             .flex_none()
-            .rounded(px(12.0))
+            .rounded(px(16.0))
             .bg(p.card_bg())
             .border_1()
             .border_color(p.surface_border)
@@ -4280,10 +4390,11 @@ impl SettingsWindow {
                     .w_full()
                     .min_w_0()
                     .p(px(11.0))
-                    .rounded(px(9.0))
-                    .bg(p.window_bg)
+                    .rounded(px(12.0))
+                    .bg(p.surface_recessed)
                     .border_1()
                     .border_color(p.accent_border)
+                    .shadow(p.recessed_shadows())
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
@@ -4474,10 +4585,11 @@ impl SettingsWindow {
                         div()
                             .w_full()
                             .p(px(10.0))
-                            .rounded(px(8.0))
-                            .bg(p.window_bg)
+                            .rounded(px(12.0))
+                            .bg(p.surface_recessed)
                             .border_1()
                             .border_color(p.accent_border)
+                            .shadow(p.recessed_shadows())
                             .flex()
                             .flex_col()
                             .gap(px(6.0))
@@ -4765,8 +4877,9 @@ impl Render for SettingsWindow {
 
         div()
             .id("kip-settings-root")
+            .relative()
             .size_full()
-            .bg(p.window_bg)
+            .bg(p.window_gradient(self.live_backdrop))
             .border_1()
             .border_color(p.window_border)
             .overflow_hidden()
@@ -4775,16 +4888,18 @@ impl Render for SettingsWindow {
             .on_key_down(cx.listener(Self::on_key_down))
             .flex()
             .flex_col()
-            // Draggable top bar
+            .child(render_liquid_backdrop(&p))
+            // Draggable glass top bar
             .child(
                 div()
                     .id("settings-titlebar")
-                    .h(px(46.0))
+                    .h(px(48.0))
                     .w_full()
                     .px(px(14.0))
                     .bg(p.header_gradient())
                     .border_b_1()
                     .border_color(p.divider)
+                    .shadow(p.header_shadows())
                     .flex()
                     .items_center()
                     .justify_between()
@@ -4804,18 +4919,20 @@ impl Render for SettingsWindow {
                             })
                             .child(
                                 div()
-                                    .w(px(23.0))
-                                    .h(px(23.0))
+                                    .w(px(24.0))
+                                    .h(px(24.0))
                                     .flex_none()
-                                    .rounded(px(7.0))
+                                    .rounded(px(8.5))
                                     .bg(p.brand_mark_bg())
                                     .border_1()
-                                    .border_color(rgba(0xffffff28))
+                                    .border_color(rgba(0xffffff5c))
                                     .shadow(vec![
-                                        BoxShadow::new(px(0.0), px(1.0), rgba(0xffffff3a).into())
+                                        BoxShadow::new(px(0.0), px(1.5), rgba(0xffffff75).into())
                                             .inset(),
-                                        BoxShadow::new(px(0.0), px(2.0), p.accent_glow)
-                                            .blur_radius(px(6.0)),
+                                        BoxShadow::new(px(0.0), px(-1.0), rgba(0xbae6fd40).into())
+                                            .inset(),
+                                        BoxShadow::new(px(0.0), px(3.0), p.accent_glow)
+                                            .blur_radius(px(10.0)),
                                     ])
                                     .flex()
                                     .items_center()
@@ -4837,14 +4954,18 @@ impl Render for SettingsWindow {
                         div()
                             .id("btn-close-settings")
                             .flex_none()
-                            .w(px(26.0))
-                            .h(px(26.0))
-                            .rounded(px(7.0))
+                            .w(px(27.0))
+                            .h(px(27.0))
+                            .rounded(px(999.0))
+                            .bg(p.glass_pill_bg())
+                            .border_1()
+                            .border_color(p.pill_border)
+                            .shadow(p.glass_pill_shadows())
                             .flex()
                             .items_center()
                             .justify_center()
                             .cursor(CursorStyle::PointingHand)
-                            .hover(|s| s.bg(p.danger_soft))
+                            .hover(|s| s.bg(p.danger_soft).border_color(p.danger_border))
                             .active(|s| s.opacity(0.75))
                             .tooltip(kip_tooltip("关闭设置窗口", mode))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

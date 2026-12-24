@@ -27,7 +27,7 @@ pub fn pulse_animation(period_ms: u64) -> Animation {
         .with_easing(gpui::pulsating_between(0.42, 1.0))
 }
 
-/// Tactile physical sliding toggle switch driven by a continuous stateful GPUI spring.
+/// Tactile Liquid Glass sliding toggle switch driven by a continuous stateful GPUI spring.
 /// Preserves instantaneous thumb position & velocity under rapid clicking.
 pub fn spring_switch(
     id: impl Into<ElementId>,
@@ -42,15 +42,20 @@ pub fn spring_switch(
     let border_off = p.switch_border_off;
     let border_on = p.accent_top;
     let thumb_off: Hsla = match p.mode {
-        ThemeMode::Dark => rgba(0xd8e0ecff).into(),
+        ThemeMode::Dark => rgba(0xe8f2ffff).into(),
         ThemeMode::Light => rgba(0xffffffff).into(),
     };
     let thumb_on: Hsla = rgba(0xffffffff).into();
-    let thumb_shadow = BoxShadow::new(px(0.0), px(1.0), rgba(0x0000003d).into())
+    let track_inset = BoxShadow::new(px(0.0), px(1.0), rgba(0x02061233).into())
         .blur_radius(px(3.0))
-        .spread_radius(px(0.0));
+        .inset();
+    let thumb_shadows = vec![
+        BoxShadow::new(px(0.0), px(1.0), rgba(0xffffffff).into()).inset(),
+        BoxShadow::new(px(0.0), px(1.5), rgba(0x02061248).into()).blur_radius(px(4.0)),
+    ];
 
-    // Outer 36x20 with 1px border => 34x18 inner. 14x14 thumb => 2px symmetric inset on all sides.
+    // GPUI/Taffy positions absolute children relative to outer border box (36x20).
+    // 14x14 thumb with 3px inset on all 4 sides: top=3, bottom=3 (3+14+3=20), left=3..19 (3+16+14+3=36).
     div()
         .id(elem_id)
         .w(px(36.0))
@@ -64,7 +69,7 @@ pub fn spring_switch(
             SpringAnimation::new(SPRING_SNAPPY).to(enabled),
             move |track, phase| {
                 let t = phase.0.clamp(0.0, 1.0);
-                let thumb_x = 2.0 + phase.0.clamp(-0.06, 1.06) * 16.0;
+                let thumb_x = 3.0 + phase.0.clamp(-0.06, 1.06) * 16.0;
                 let bg: Hsla = KipPalette::lerp_hsla(track_off, track_on, t);
                 let border: Hsla = KipPalette::lerp_hsla(border_off, border_on, t);
                 let thumb_bg: Hsla = KipPalette::lerp_hsla(thumb_off, thumb_on, t);
@@ -74,23 +79,24 @@ pub fn spring_switch(
                     .bg(bg)
                     .border_1()
                     .border_color(border)
+                    .shadow(vec![track_inset])
                     .child(
                         div()
                             .absolute()
-                            .top(px(2.0))
+                            .top(px(3.0))
                             .left(px(thumb_x))
                             .w(px(14.0))
                             .h(px(14.0))
                             .rounded(px(999.0))
                             .bg(thumb_bg)
-                            .shadow(vec![thumb_shadow]),
+                            .shadow(thumb_shadows.clone()),
                     )
             },
         )
         .into_any_element()
 }
 
-/// Compact sliding switch for dense service rows (32×18px), unified on `p.accent`.
+/// Compact Liquid Glass sliding switch for dense service rows (32×18px), unified on `p.accent`.
 pub fn spring_switch_compact(
     id: impl Into<ElementId>,
     enabled: bool,
@@ -104,15 +110,19 @@ pub fn spring_switch_compact(
     let border_off = p.switch_border_off;
     let border_on = p.accent_top;
     let thumb_off: Hsla = match p.mode {
-        ThemeMode::Dark => rgba(0xd8e0ecff).into(),
+        ThemeMode::Dark => rgba(0xe8f2ffff).into(),
         ThemeMode::Light => rgba(0xffffffff).into(),
     };
     let thumb_on: Hsla = rgba(0xffffffff).into();
-    let thumb_shadow = BoxShadow::new(px(0.0), px(1.0), rgba(0x0000003d).into())
+    let track_inset = BoxShadow::new(px(0.0), px(1.0), rgba(0x02061233).into())
         .blur_radius(px(2.5))
-        .spread_radius(px(0.0));
+        .inset();
+    let thumb_shadows = vec![
+        BoxShadow::new(px(0.0), px(1.0), rgba(0xffffffff).into()).inset(),
+        BoxShadow::new(px(0.0), px(1.2), rgba(0x02061244).into()).blur_radius(px(3.0)),
+    ];
 
-    // Outer 32x18 with 1px border => 30x16 inner. 12x12 thumb => 2px symmetric inset on all sides.
+    // Outer border box 32x18 with 12x12 thumb => 3px symmetric inset on all 4 sides (3+14+12+3=32, 3+12+3=18).
     div()
         .id(elem_id)
         .w(px(32.0))
@@ -126,7 +136,7 @@ pub fn spring_switch_compact(
             SpringAnimation::new(SPRING_SNAPPY).to(enabled),
             move |track, phase| {
                 let t = phase.0.clamp(0.0, 1.0);
-                let thumb_x = 2.0 + phase.0.clamp(-0.06, 1.06) * 14.0;
+                let thumb_x = 3.0 + phase.0.clamp(-0.06, 1.06) * 14.0;
                 let bg: Hsla = KipPalette::lerp_hsla(track_off, track_on, t);
                 let border: Hsla = KipPalette::lerp_hsla(border_off, border_on, t);
                 let thumb_bg: Hsla = KipPalette::lerp_hsla(thumb_off, thumb_on, t);
@@ -136,16 +146,17 @@ pub fn spring_switch_compact(
                     .bg(bg)
                     .border_1()
                     .border_color(border)
+                    .shadow(vec![track_inset])
                     .child(
                         div()
                             .absolute()
-                            .top(px(2.0))
+                            .top(px(3.0))
                             .left(px(thumb_x))
                             .w(px(12.0))
                             .h(px(12.0))
                             .rounded(px(999.0))
                             .bg(thumb_bg)
-                            .shadow(vec![thumb_shadow]),
+                            .shadow(thumb_shadows.clone()),
                     )
             },
         )
@@ -161,15 +172,13 @@ impl Render for KipTooltip {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let p = KipPalette::for_mode(self.mode);
         div()
-            .px(px(8.0))
+            .px(px(9.5))
             .py(px(4.5))
-            .rounded(px(7.0))
-            .bg(p.surface_top)
+            .rounded(px(999.0))
+            .bg(p.card_bg())
             .border_1()
             .border_color(p.surface_border_strong)
-            .shadow(vec![
-                BoxShadow::new(px(0.0), px(4.0), p.shadow_color).blur_radius(px(12.0)),
-            ])
+            .shadow(p.card_shadows())
             .font_family("Microsoft YaHei UI")
             .text_size(px(11.0))
             .text_color(p.text_primary)
@@ -177,7 +186,7 @@ impl Render for KipTooltip {
     }
 }
 
-/// Builds a crisp native GPUI tooltip view for icon-only buttons.
+/// Builds a crisp frosted Liquid Glass tooltip view for icon-only buttons.
 pub fn kip_tooltip(
     text: impl Into<SharedString>,
     mode: ThemeMode,

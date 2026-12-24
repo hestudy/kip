@@ -187,6 +187,72 @@ pub fn apply_app_window_icon(handle: isize) {
     }
 }
 
+/// Returns whether the host OS supports zero-lag, halo-free native window backdrop blur
+/// (macOS NSVisualEffectView or Windows 11 22H2+ DWMWA_SYSTEMBACKDROP_TYPE).
+/// Windows 10's legacy SetWindowCompositionAttribute Acrylic causes drag latency and
+/// renders a thick gray blur halo over the invisible 8px WS_THICKFRAME margin.
+pub fn supports_smooth_glass_backdrop() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::supports_smooth_glass_backdrop()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        true
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        false
+    }
+}
+
+/// Choose the optimal GPUI `WindowBackgroundAppearance` for interactive Liquid Glass windows:
+/// - Windows 11 22H2+: `MicaBackdrop` (hardware DWM system backdrop, zero drag lag/halo)
+/// - macOS: `Blurred` (`NSVisualEffectView`)
+/// - Windows 10 & other platforms: `Opaque` (silky drag + zero outer blur halo; rich GPU glass layers)
+pub fn interactive_window_background() -> gpui::WindowBackgroundAppearance {
+    #[cfg(target_os = "windows")]
+    {
+        if supports_smooth_glass_backdrop() {
+            gpui::WindowBackgroundAppearance::MicaBackdrop
+        } else {
+            gpui::WindowBackgroundAppearance::Opaque
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        gpui::WindowBackgroundAppearance::Blurred
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        gpui::WindowBackgroundAppearance::Opaque
+    }
+}
+
+/// Apply native rounded corners and DWM theme polarity for Liquid Glass windows.
+pub fn apply_glass_window_chrome(handle: isize, dark_mode: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        windows::apply_glass_window_chrome(handle, dark_mode);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (handle, dark_mode);
+    }
+}
+
+/// Synchronize Liquid Glass DWM chrome across every open Kip window (Main + Settings).
+pub fn apply_glass_chrome_to_all_own_windows(dark_mode: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        windows::apply_glass_chrome_to_all_own_windows(dark_mode);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = dark_mode;
+    }
+}
+
 /// Query whether Kip is registered to launch automatically at OS login.
 pub fn is_launch_at_login_enabled() -> bool {
     #[cfg(target_os = "windows")]

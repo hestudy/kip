@@ -14,7 +14,7 @@ use crate::config::{HotkeyAction, KipConfig, TranslationHistory};
 use crate::hotkeys::GlobalHotkeyManager;
 use crate::ocr::OcrManager;
 use crate::platform::{self, CapturedScreen, OcrResult, SystemTrayRuntime, TrayEvent};
-use crate::theme::{KipPalette, ThemeMode};
+use crate::theme::{KipPalette, ThemeMode, render_liquid_backdrop};
 use crate::translator::{
     self, EngineResult, Language, ServiceOutput, build_initial_cards, contains_cjk,
     smart_join_broken_lines,
@@ -69,6 +69,7 @@ pub struct KipMainWindow {
     updater: UpdateManager,
     update_state: UpdateState,
     tray: SystemTrayRuntime,
+    live_backdrop: bool,
     pinned: bool,
     main_hwnd: isize,
     source_lang: Language,
@@ -328,6 +329,7 @@ impl KipMainWindow {
             updater,
             update_state: initial_update_state,
             tray,
+            live_backdrop: enable_background_update && platform::supports_smooth_glass_backdrop(),
             pinned: false,
             main_hwnd: 0,
             source_lang: Language::Auto,
@@ -386,6 +388,7 @@ impl KipMainWindow {
             if h != 0 {
                 self.main_hwnd = h;
                 platform::apply_app_window_icon(h);
+                platform::apply_glass_window_chrome(h, self.config.dark_mode);
             }
         }
     }
@@ -420,6 +423,9 @@ impl KipMainWindow {
         let mode = new_config.theme_mode();
         self.tray.update_hotkeys(new_config.hotkeys.clone());
         self.config = new_config;
+        if self.live_backdrop {
+            platform::apply_glass_chrome_to_all_own_windows(self.config.dark_mode);
+        }
         self.input
             .update(cx, |input, cx| input.set_theme_mode(mode, cx));
         let current_text = self.input.read(cx).text().to_string();
@@ -709,7 +715,7 @@ impl KipMainWindow {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: None,
                 window_decorations: Some(WindowDecorations::Client),
-                window_background: WindowBackgroundAppearance::Opaque,
+                window_background: platform::interactive_window_background(),
                 kind: WindowKind::Normal,
                 is_resizable: true,
                 is_movable: true,
@@ -726,6 +732,7 @@ impl KipMainWindow {
                         ocr_manager,
                         updater,
                         check_updates_now,
+                        platform::supports_smooth_glass_backdrop(),
                         Box::new(move |updated_cfg, cx| {
                             main_entity.update(cx, |main, cx| {
                                 main.apply_updated_config(updated_cfg, cx);
@@ -742,6 +749,7 @@ impl KipMainWindow {
             },
         );
 
+        let dark_for_settings = self.config.dark_mode;
         cx.spawn(async move |this, cx| {
             if let Ok(settings_handle) = opening.await {
                 let _ = this.update(cx, |view, cx| {
@@ -753,6 +761,7 @@ impl KipMainWindow {
                         win.activate_window();
                     });
                 });
+                platform::apply_glass_chrome_to_all_own_windows(dark_for_settings);
             }
         })
         .detach();
@@ -762,6 +771,9 @@ impl KipMainWindow {
         let dark = !self.config.dark_mode;
         self.config.dark_mode = dark;
         self.theme_turns += 1.0;
+        if self.live_backdrop {
+            platform::apply_glass_chrome_to_all_own_windows(dark);
+        }
         let _ = KipConfig::update_on_disk(|c| {
             c.dark_mode = dark;
         });
@@ -1420,12 +1432,13 @@ impl KipMainWindow {
 
         div()
             .id("kip-titlebar")
-            .h(px(48.0))
+            .h(px(50.0))
             .w_full()
-            .px(px(12.0))
+            .px(px(13.0))
             .bg(p.header_gradient())
             .border_b_1()
             .border_color(p.divider)
+            .shadow(p.header_shadows())
             .flex()
             .items_center()
             .justify_between()
@@ -1439,24 +1452,25 @@ impl KipMainWindow {
                     .h_full()
                     .flex()
                     .items_center()
-                    .gap(px(8.5))
+                    .gap(px(9.0))
                     .window_control_area(WindowControlArea::Drag)
                     .on_mouse_down(MouseButton::Left, |_e, window, _| {
                         window.start_window_move();
                     })
                     .child(
                         div()
-                            .w(px(24.0))
-                            .h(px(24.0))
+                            .w(px(25.0))
+                            .h(px(25.0))
                             .flex_none()
-                            .rounded(px(7.5))
+                            .rounded(px(9.0))
                             .bg(p.brand_mark_bg())
                             .border_1()
-                            .border_color(rgba(0xffffff28))
+                            .border_color(rgba(0xffffff5c))
                             .shadow(vec![
-                                BoxShadow::new(px(0.0), px(1.0), rgba(0xffffff3a).into()).inset(),
-                                BoxShadow::new(px(0.0), px(2.0), p.accent_glow)
-                                    .blur_radius(px(6.0)),
+                                BoxShadow::new(px(0.0), px(1.5), rgba(0xffffff75).into()).inset(),
+                                BoxShadow::new(px(0.0), px(-1.0), rgba(0xbae6fd40).into()).inset(),
+                                BoxShadow::new(px(0.0), px(3.0), p.accent_glow)
+                                    .blur_radius(px(10.0)),
                             ])
                             .flex()
                             .items_center()
@@ -1480,29 +1494,32 @@ impl KipMainWindow {
                     .flex_none()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(6.5))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
-                    // Primary focal action: Screenshot OCR pill with optical reticle icon
+                    // Primary focal action: Screenshot OCR liquid glass capsule
                     .child(
                         div()
                             .id("btn-capture")
-                            .h(px(28.0))
+                            .h(px(29.0))
                             .flex()
                             .items_center()
                             .gap(px(5.5))
-                            .pl(px(8.5))
-                            .pr(px(5.5))
-                            .rounded(px(8.0))
+                            .pl(px(10.0))
+                            .pr(px(6.0))
+                            .rounded(px(999.0))
                             .bg(p.accent_soft)
                             .border_1()
                             .border_color(p.accent_border)
                             .shadow(vec![
                                 BoxShadow::new(px(0.0), px(1.0), p.specular_top).inset(),
+                                BoxShadow::new(px(0.0), px(2.0), p.accent_glow)
+                                    .blur_radius(px(10.0))
+                                    .spread_radius(px(-3.0)),
                             ])
                             .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.accent_text)
                             .cursor(CursorStyle::PointingHand)
                             .hover(|s| s.opacity(0.9))
@@ -1515,12 +1532,15 @@ impl KipMainWindow {
                             .when(!capture_shortcut.is_empty(), |el| {
                                 el.child(
                                     div()
-                                        .px(px(5.0))
-                                        .py(px(1.5))
-                                        .rounded(px(4.5))
+                                        .h(px(18.0))
+                                        .px(px(6.5))
+                                        .rounded(px(999.0))
                                         .bg(p.keycap_bg)
                                         .border_1()
                                         .border_color(p.keycap_border)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
                                         .font_family("Consolas")
                                         .text_size(px(9.5))
                                         .text_color(p.text_secondary)
@@ -1528,24 +1548,25 @@ impl KipMainWindow {
                                 )
                             }),
                     )
-                    // Recessed segmented utility icon cluster: History, Pin, Theme, Settings
+                    // Recessed liquid glass utility capsule: History, Pin, Theme, Settings
                     .child(
                         div()
-                            .h(px(28.0))
-                            .px(px(2.5))
-                            .rounded(px(8.5))
+                            .h(px(30.0))
+                            .px(px(3.5))
+                            .rounded(px(999.0))
                             .bg(p.surface_recessed)
                             .border_1()
-                            .border_color(p.surface_border)
+                            .border_color(p.divider)
+                            .shadow(p.recessed_shadows())
                             .flex()
                             .items_center()
-                            .gap(px(2.0))
+                            .gap(px(2.5))
                             .child(
                                 div()
                                     .id("btn-history")
-                                    .w(px(24.0))
-                                    .h(px(22.0))
-                                    .rounded(px(6.0))
+                                    .w(px(23.0))
+                                    .h(px(23.0))
+                                    .rounded(px(999.0))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -1581,9 +1602,9 @@ impl KipMainWindow {
                             .child(
                                 div()
                                     .id("btn-pin")
-                                    .w(px(24.0))
-                                    .h(px(22.0))
-                                    .rounded(px(6.0))
+                                    .w(px(23.0))
+                                    .h(px(23.0))
+                                    .rounded(px(999.0))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -1629,9 +1650,9 @@ impl KipMainWindow {
                             .child(
                                 div()
                                     .id("btn-theme")
-                                    .w(px(24.0))
-                                    .h(px(22.0))
-                                    .rounded(px(6.0))
+                                    .w(px(23.0))
+                                    .h(px(23.0))
+                                    .rounded(px(999.0))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -1671,9 +1692,9 @@ impl KipMainWindow {
                                 div()
                                     .id("btn-settings")
                                     .relative()
-                                    .w(px(24.0))
-                                    .h(px(22.0))
-                                    .rounded(px(6.0))
+                                    .w(px(23.0))
+                                    .h(px(23.0))
+                                    .rounded(px(999.0))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -1704,18 +1725,22 @@ impl KipMainWindow {
                                     }),
                             ),
                     )
-                    // Close / Hide-to-tray icon button
+                    // Circular glass close / hide-to-tray icon button
                     .child(
                         div()
                             .id("btn-close")
-                            .w(px(26.0))
-                            .h(px(26.0))
-                            .rounded(px(7.0))
+                            .w(px(27.0))
+                            .h(px(27.0))
+                            .rounded(px(999.0))
+                            .bg(p.glass_pill_bg())
+                            .border_1()
+                            .border_color(p.pill_border)
+                            .shadow(p.glass_pill_shadows())
                             .flex()
                             .items_center()
                             .justify_center()
                             .cursor(CursorStyle::PointingHand)
-                            .hover(|s| s.bg(p.danger_soft))
+                            .hover(|s| s.bg(p.danger_soft).border_color(p.danger_border))
                             .active(|s| s.opacity(0.75))
                             .tooltip(kip_tooltip(
                                 if self.config.minimize_to_tray {
@@ -1748,7 +1773,7 @@ impl KipMainWindow {
         let mut card = div()
             .w_full()
             .flex_none()
-            .rounded(px(12.0))
+            .rounded(px(16.0))
             .bg(p.card_bg())
             .border_1()
             .border_color(if is_focused {
@@ -1761,10 +1786,10 @@ impl KipMainWindow {
             } else {
                 p.card_shadows()
             })
-            .p(px(11.0))
+            .p(px(12.0))
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(px(9.0))
             .child(
                 div()
                     .flex()
@@ -1775,7 +1800,7 @@ impl KipMainWindow {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(5.0))
+                            .gap(px(5.5))
                             .child(
                                 div()
                                     .text_size(px(11.0))
@@ -1793,18 +1818,19 @@ impl KipMainWindow {
                                     .flex()
                                     .items_center()
                                     .gap(px(3.5))
-                                    .px(px(6.5))
-                                    .py(px(2.0))
-                                    .rounded(px(6.0))
-                                    .bg(p.pill_bg)
+                                    .px(px(8.5))
+                                    .py(px(2.5))
+                                    .rounded(px(999.0))
+                                    .bg(p.glass_pill_bg())
                                     .border_1()
-                                    .border_color(transparent_black())
+                                    .border_color(p.pill_border)
+                                    .shadow(p.glass_pill_shadows())
                                     .text_size(px(10.5))
                                     .text_color(p.text_secondary)
                                     .cursor(CursorStyle::PointingHand)
                                     .hover(|s| {
                                         s.bg(p.surface_hover)
-                                            .border_color(p.surface_border)
+                                            .border_color(p.surface_border_strong)
                                             .text_color(p.text_primary)
                                     })
                                     .active(|s| s.bg(p.surface_active))
@@ -1820,20 +1846,21 @@ impl KipMainWindow {
                                     .flex()
                                     .items_center()
                                     .gap(px(3.5))
-                                    .px(px(6.5))
-                                    .py(px(2.0))
-                                    .rounded(px(6.0))
+                                    .px(px(8.5))
+                                    .py(px(2.5))
+                                    .rounded(px(999.0))
                                     .bg(if join_active {
-                                        p.accent_soft
+                                        p.accent_soft.into()
                                     } else {
-                                        p.pill_bg
+                                        p.glass_pill_bg()
                                     })
                                     .border_1()
                                     .border_color(if join_active {
                                         p.accent_border
                                     } else {
-                                        transparent_black()
+                                        p.pill_border
                                     })
+                                    .shadow(p.glass_pill_shadows())
                                     .text_size(px(10.5))
                                     .text_color(if join_active {
                                         p.accent_text
@@ -1886,10 +1913,13 @@ impl KipMainWindow {
                                         .flex()
                                         .items_center()
                                         .gap(px(3.5))
-                                        .px(px(6.0))
-                                        .py(px(2.0))
-                                        .rounded(px(6.0))
-                                        .bg(p.pill_bg)
+                                        .px(px(8.0))
+                                        .py(px(2.5))
+                                        .rounded(px(999.0))
+                                        .bg(p.glass_pill_bg())
+                                        .border_1()
+                                        .border_color(p.pill_border)
+                                        .shadow(p.glass_pill_shadows())
                                         .text_size(px(10.5))
                                         .text_color(p.text_secondary)
                                         .cursor(CursorStyle::PointingHand)
@@ -1904,10 +1934,12 @@ impl KipMainWindow {
                             })
                             .child(
                                 div()
-                                    .px(px(5.5))
-                                    .py(px(1.5))
-                                    .rounded(px(5.0))
+                                    .px(px(7.0))
+                                    .py(px(2.0))
+                                    .rounded(px(999.0))
                                     .bg(p.surface_recessed)
+                                    .border_1()
+                                    .border_color(p.divider)
                                     .font_family("Consolas")
                                     .text_size(px(10.5))
                                     .text_color(p.text_muted)
@@ -1918,14 +1950,19 @@ impl KipMainWindow {
                                     div()
                                         .id("btn-clear-input")
                                         .w(px(22.0))
-                                        .h(px(20.0))
-                                        .rounded(px(6.0))
-                                        .bg(p.pill_bg)
+                                        .h(px(22.0))
+                                        .rounded(px(999.0))
+                                        .bg(p.glass_pill_bg())
+                                        .border_1()
+                                        .border_color(p.pill_border)
+                                        .shadow(p.glass_pill_shadows())
                                         .flex()
                                         .items_center()
                                         .justify_center()
                                         .cursor(CursorStyle::PointingHand)
-                                        .hover(|s| s.bg(p.danger_soft))
+                                        .hover(|s| {
+                                            s.bg(p.danger_soft).border_color(p.danger_border)
+                                        })
                                         .active(|s| s.opacity(0.75))
                                         .tooltip(kip_tooltip("清空原文 (Esc)", p.mode))
                                         .on_click(cx.listener(|this, _, window, cx| {
@@ -1936,11 +1973,11 @@ impl KipMainWindow {
                             }),
                     ),
             )
-            // Recessed input well (vertical padding lives inside KipTextInput's scroll child for clean clipping)
+            // Carved concave crystal input well (vertical padding lives inside KipTextInput's scroll child)
             .child(
                 div()
                     .w_full()
-                    .rounded(px(8.5))
+                    .rounded(px(12.0))
                     .bg(p.surface_recessed)
                     .border_1()
                     .border_color(if is_focused {
@@ -1949,7 +1986,7 @@ impl KipMainWindow {
                         p.divider
                     })
                     .shadow(p.recessed_shadows())
-                    .px(px(10.0))
+                    .px(px(10.5))
                     .child(self.input.clone()),
             );
 
@@ -2055,9 +2092,9 @@ impl KipMainWindow {
         if let Some(toast) = self.toast_message.as_ref() {
             card = card.child(
                 div()
-                    .px(px(9.0))
-                    .py(px(5.5))
-                    .rounded(px(7.0))
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(10.0))
                     .bg(p.success_soft)
                     .border_1()
                     .border_color(p.success_border)
@@ -2077,9 +2114,9 @@ impl KipMainWindow {
         if let Some(err) = self.capture_error.as_ref() {
             card = card.child(
                 div()
-                    .px(px(9.0))
-                    .py(px(5.5))
-                    .rounded(px(7.0))
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(10.0))
                     .bg(p.danger_soft)
                     .border_1()
                     .border_color(p.danger_border)
@@ -2094,9 +2131,9 @@ impl KipMainWindow {
 
     fn render_metric_pill(&self, text: String, bg: Hsla, fg: Hsla) -> impl IntoElement + use<> {
         div()
-            .px(px(6.0))
+            .px(px(7.5))
             .py(px(1.5))
-            .rounded(px(5.0))
+            .rounded(px(999.0))
             .bg(bg)
             .font_family("Consolas")
             .text_size(px(10.0))
@@ -2116,9 +2153,9 @@ impl KipMainWindow {
         div()
             .w_full()
             .flex_none()
-            .px(px(8.0))
-            .py(px(6.0))
-            .rounded(px(11.0))
+            .px(px(8.5))
+            .py(px(6.5))
+            .rounded(px(16.0))
             .bg(p.card_bg())
             .border_1()
             .border_color(p.surface_border)
@@ -2132,23 +2169,25 @@ impl KipMainWindow {
                     .flex()
                     .items_center()
                     .gap(px(4.0))
-                    .p(px(2.5))
-                    .rounded(px(8.5))
+                    .p(px(3.0))
+                    .rounded(px(999.0))
                     .bg(p.surface_recessed)
                     .border_1()
                     .border_color(p.divider)
+                    .shadow(p.recessed_shadows())
                     .child(
                         div()
                             .id("lang-source")
                             .flex()
                             .items_center()
                             .gap(px(4.0))
-                            .px(px(9.0))
-                            .py(px(4.0))
-                            .rounded(px(6.5))
-                            .bg(p.surface_bg)
+                            .px(px(10.5))
+                            .py(px(4.5))
+                            .rounded(px(999.0))
+                            .bg(p.glass_pill_bg())
                             .border_1()
-                            .border_color(p.surface_border)
+                            .border_color(p.pill_border)
+                            .shadow(p.glass_pill_shadows())
                             .text_size(px(12.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.text_primary)
@@ -2166,8 +2205,8 @@ impl KipMainWindow {
                         div()
                             .id("lang-swap")
                             .w(px(26.0))
-                            .h(px(24.0))
-                            .rounded(px(6.5))
+                            .h(px(26.0))
+                            .rounded(px(999.0))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -2197,12 +2236,13 @@ impl KipMainWindow {
                             .flex()
                             .items_center()
                             .gap(px(4.0))
-                            .px(px(9.0))
-                            .py(px(4.0))
-                            .rounded(px(6.5))
-                            .bg(p.surface_bg)
+                            .px(px(10.5))
+                            .py(px(4.5))
+                            .rounded(px(999.0))
+                            .bg(p.glass_pill_bg())
                             .border_1()
-                            .border_color(p.surface_border)
+                            .border_color(p.pill_border)
+                            .shadow(p.glass_pill_shadows())
                             .text_size(px(12.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.text_primary)
@@ -2223,13 +2263,13 @@ impl KipMainWindow {
                     .id("btn-translate")
                     .flex()
                     .items_center()
-                    .gap(px(5.0))
-                    .px(px(13.0))
-                    .py(px(5.5))
-                    .rounded(px(8.0))
+                    .gap(px(5.5))
+                    .px(px(15.0))
+                    .py(px(6.5))
+                    .rounded(px(999.0))
                     .bg(p.accent_button_bg())
                     .border_1()
-                    .border_color(rgba(0xffffff22))
+                    .border_color(rgba(0xffffff4c))
                     .shadow(p.accent_button_shadows())
                     .text_size(px(12.0))
                     .font_weight(FontWeight::SEMIBOLD)
@@ -2348,12 +2388,13 @@ impl KipMainWindow {
                             .flex()
                             .items_center()
                             .gap(px(4.0))
-                            .px(px(8.0))
+                            .px(px(9.0))
                             .py(px(3.0))
-                            .rounded(px(6.0))
-                            .bg(p.surface_bg)
+                            .rounded(px(999.0))
+                            .bg(p.glass_pill_bg())
                             .border_1()
-                            .border_color(p.surface_border)
+                            .border_color(p.pill_border)
+                            .shadow(p.glass_pill_shadows())
                             .text_size(px(11.0))
                             .text_color(p.text_primary)
                             .cursor(CursorStyle::PointingHand)
@@ -2371,12 +2412,13 @@ impl KipMainWindow {
         if let Some(phonetic) = engine.phonetic.as_ref() {
             body_inner = body_inner.child(
                 div()
-                    .px(px(8.0))
-                    .py(px(3.5))
-                    .rounded(px(6.0))
+                    .px(px(9.5))
+                    .py(px(4.5))
+                    .rounded(px(10.0))
                     .bg(p.surface_recessed)
                     .border_1()
                     .border_color(p.divider)
+                    .shadow(p.recessed_shadows())
                     .text_size(px(12.0))
                     .text_color(p.text_secondary)
                     .child(phonetic.clone()),
@@ -2435,9 +2477,9 @@ impl KipMainWindow {
                     .child(
                         div()
                             .mt(px(1.5))
-                            .px(px(6.0))
+                            .px(px(7.0))
                             .py(px(1.0))
-                            .rounded(px(5.0))
+                            .rounded(px(999.0))
                             .bg(badge_bg)
                             .border_1()
                             .border_color(badge_border)
@@ -2464,12 +2506,13 @@ impl KipMainWindow {
             body_inner = body_inner.child(
                 div()
                     .mt(px(2.0))
-                    .px(px(9.0))
-                    .py(px(7.5))
-                    .rounded(px(7.5))
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(11.0))
                     .bg(p.surface_recessed)
                     .border_1()
                     .border_color(p.divider)
+                    .shadow(p.recessed_shadows())
                     .flex()
                     .items_stretch()
                     .gap(px(8.5))
@@ -2492,12 +2535,14 @@ impl KipMainWindow {
             );
         }
 
-        let scroll_viewport = div()
-            .id(SharedString::from(format!("engine-scroll-{engine_id}")))
-            .w_full()
-            .max_h(px(224.0))
-            .overflow_y_scroll()
-            .child(body_inner);
+        let scroll_viewport = div().w_full().py(px(4.0)).child(
+            div()
+                .id(SharedString::from(format!("engine-scroll-{engine_id}")))
+                .w_full()
+                .max_h(px(216.0))
+                .overflow_y_scroll()
+                .child(body_inner),
+        );
 
         let chevron_spring_id = SharedString::from(format!("chevron-spring-{engine_id}"));
         let body_spring_id = SharedString::from(format!("body-spring-{engine_id}"));
@@ -2505,7 +2550,7 @@ impl KipMainWindow {
         div()
             .w_full()
             .flex_none()
-            .rounded(px(12.0))
+            .rounded(px(16.0))
             .bg(p.card_bg())
             .border_1()
             .border_color(p.surface_border)
@@ -2516,8 +2561,8 @@ impl KipMainWindow {
             .child(
                 div()
                     .id(SharedString::from(format!("engine-hdr-{engine_id}")))
-                    .px(px(12.0))
-                    .py(px(9.0))
+                    .px(px(13.0))
+                    .py(px(9.5))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -2538,11 +2583,11 @@ impl KipMainWindow {
                             .flex()
                             .items_center()
                             .gap(px(7.5))
-                            // Engine identity stripe
+                            // Engine identity liquid bar
                             .child(
                                 div()
                                     .w(px(3.0))
-                                    .h(px(15.0))
+                                    .h(px(16.0))
                                     .flex_none()
                                     .rounded(px(999.0))
                                     .bg(stripe_color),
@@ -2550,9 +2595,9 @@ impl KipMainWindow {
                             .child(
                                 div()
                                     .flex_none()
-                                    .px(px(5.5))
+                                    .px(px(6.5))
                                     .py(px(1.5))
-                                    .rounded(px(5.0))
+                                    .rounded(px(999.0))
                                     .bg(badge_bg)
                                     .border_1()
                                     .border_color(badge_border)
@@ -2623,9 +2668,12 @@ impl KipMainWindow {
                                     div()
                                         .id(SharedString::from(format!("speak-{engine_id}")))
                                         .w(px(24.0))
-                                        .h(px(22.0))
-                                        .rounded(px(6.0))
-                                        .bg(p.pill_bg)
+                                        .h(px(23.0))
+                                        .rounded(px(999.0))
+                                        .bg(p.glass_pill_bg())
+                                        .border_1()
+                                        .border_color(p.pill_border)
+                                        .shadow(p.glass_pill_shadows())
                                         .flex()
                                         .items_center()
                                         .justify_center()
@@ -2642,19 +2690,24 @@ impl KipMainWindow {
                             .child(
                                 div()
                                     .id(SharedString::from(format!("copy-{engine_id}")))
-                                    .h(px(22.0))
-                                    .px(px(7.0))
-                                    .rounded(px(6.0))
+                                    .h(px(23.0))
+                                    .px(px(8.5))
+                                    .rounded(px(999.0))
                                     .flex()
                                     .items_center()
                                     .gap(px(4.0))
-                                    .bg(if is_copied { p.success_soft } else { p.pill_bg })
+                                    .bg(if is_copied {
+                                        p.success_soft.into()
+                                    } else {
+                                        p.glass_pill_bg()
+                                    })
                                     .border_1()
                                     .border_color(if is_copied {
                                         p.success_border
                                     } else {
-                                        transparent_black()
+                                        p.pill_border
                                     })
+                                    .shadow(p.glass_pill_shadows())
                                     .text_size(px(10.5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(if is_copied {
@@ -3106,12 +3159,13 @@ impl KipMainWindow {
                         .id(SharedString::from(format!("hist-row-{idx}")))
                         .w_full()
                         .flex_none()
-                        .px(px(9.5))
-                        .py(px(7.0))
-                        .rounded(px(8.0))
+                        .px(px(10.5))
+                        .py(px(7.5))
+                        .rounded(px(11.0))
                         .bg(p.surface_recessed)
                         .border_1()
                         .border_color(p.divider)
+                        .shadow(p.recessed_shadows())
                         .cursor(CursorStyle::PointingHand)
                         .hover(|s| s.bg(p.surface_hover).border_color(p.accent_border))
                         .active(|s| s.bg(p.surface_active))
@@ -3143,12 +3197,14 @@ impl KipMainWindow {
                                 .child(
                                     div()
                                         .flex_none()
-                                        .px(px(5.0))
-                                        .py(px(1.0))
-                                        .rounded(px(4.5))
-                                        .bg(p.pill_bg)
+                                        .px(px(7.0))
+                                        .py(px(1.5))
+                                        .rounded(px(999.0))
+                                        .bg(p.glass_pill_bg())
+                                        .border_1()
+                                        .border_color(p.pill_border)
                                         .text_size(px(9.5))
-                                        .text_color(p.text_muted)
+                                        .text_color(p.text_secondary)
                                         .child(item.target_lang_label.clone()),
                                 ),
                         )
@@ -3164,15 +3220,15 @@ impl KipMainWindow {
 
         let card_inner = div()
             .w_full()
-            .rounded(px(12.0))
+            .rounded(px(16.0))
             .bg(p.card_bg())
             .border_1()
-            .border_color(p.accent_border)
+            .border_color(p.surface_border_strong)
             .shadow(p.card_shadows())
-            .p(px(11.0))
+            .p(px(12.0))
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(px(8.5))
             .child(
                 div()
                     .w_full()
@@ -3205,14 +3261,19 @@ impl KipMainWindow {
                                 el.child(
                                     div()
                                         .id("btn-clear-history")
-                                        .px(px(7.0))
+                                        .px(px(9.0))
                                         .py(px(2.5))
-                                        .rounded(px(6.0))
-                                        .bg(p.pill_bg)
+                                        .rounded(px(999.0))
+                                        .bg(p.glass_pill_bg())
+                                        .border_1()
+                                        .border_color(p.pill_border)
+                                        .shadow(p.glass_pill_shadows())
                                         .text_size(px(10.5))
                                         .text_color(p.danger)
                                         .cursor(CursorStyle::PointingHand)
-                                        .hover(|s| s.bg(p.danger_soft))
+                                        .hover(|s| {
+                                            s.bg(p.danger_soft).border_color(p.danger_border)
+                                        })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.history.clear();
                                             std::thread::spawn(move || {
@@ -3226,10 +3287,13 @@ impl KipMainWindow {
                             .child(
                                 div()
                                     .id("btn-close-history")
-                                    .px(px(7.0))
+                                    .px(px(9.0))
                                     .py(px(2.5))
-                                    .rounded(px(6.0))
-                                    .bg(p.pill_bg)
+                                    .rounded(px(999.0))
+                                    .bg(p.glass_pill_bg())
+                                    .border_1()
+                                    .border_color(p.pill_border)
+                                    .shadow(p.glass_pill_shadows())
                                     .text_size(px(10.5))
                                     .text_color(p.text_secondary)
                                     .cursor(CursorStyle::PointingHand)
@@ -3295,10 +3359,10 @@ impl KipMainWindow {
 
         div()
             .id("kip-footer-drag")
-            .h(px(30.0))
+            .h(px(31.0))
             .w_full()
             .px(px(13.0))
-            .bg(p.header_bg)
+            .bg(p.footer_gradient())
             .border_t_1()
             .border_color(p.divider)
             .flex()
@@ -3411,8 +3475,9 @@ impl Render for KipMainWindow {
 
         div()
             .id("kip-root")
+            .relative()
             .size_full()
-            .bg(p.window_bg)
+            .bg(p.window_gradient(self.live_backdrop))
             .border_1()
             .border_color(p.window_border)
             .overflow_hidden()
@@ -3428,6 +3493,7 @@ impl Render for KipMainWindow {
             .on_action(cx.listener(Self::quit_app))
             .flex()
             .flex_col()
+            .child(render_liquid_backdrop(&p))
             .child(header)
             .child(
                 div()
