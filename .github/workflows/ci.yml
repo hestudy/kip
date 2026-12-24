@@ -37,13 +37,9 @@ jobs:
       - name: Build release binary
         run: cargo build --release
 
-  cross-platform-check:
-    name: Cross-Platform Check (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, ubuntu-latest]
+  linux-check:
+    name: Linux Check (ubuntu-latest)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -52,13 +48,28 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Install Linux GPUI system libraries
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
             libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libvulkan-dev libfontconfig1-dev libssl-dev pkg-config
+
+      - name: Cargo check & offline unit tests
+        run: cargo test
+
+  macos-check:
+    name: macOS Check (macos-15)
+    # Skip on branch push so pushing a commit + release tag does not compete for
+    # scarce GitHub-hosted macOS ARM64 runners with the Release workflow.
+    if: github.event_name != 'push'
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
 
       - name: Cargo check & offline unit tests
         run: cargo test

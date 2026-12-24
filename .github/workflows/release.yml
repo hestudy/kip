@@ -52,7 +52,7 @@ jobs:
             run_tests: true
 
           - label: macOS Apple Silicon (aarch64)
-            os: macos-latest
+            os: macos-15
             platform: macos
             target: aarch64-apple-darwin
             artifact: kip-macos-aarch64.tar.gz
