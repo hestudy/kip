@@ -15,6 +15,7 @@ env:
 jobs:
   windows-verify:
     name: Windows Lint, Test & Build
+    if: github.event_name != 'schedule'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -39,6 +40,7 @@ jobs:
 
   linux-check:
     name: Linux Check (ubuntu-latest)
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -60,9 +62,9 @@ jobs:
 
   macos-check:
     name: macOS Check (macos-15)
-    # Skip on branch push so pushing a commit + release tag does not compete for
-    # scarce GitHub-hosted macOS ARM64 runners with the Release workflow.
-    if: github.event_name != 'push'
+    # Skip on branch push and daily health schedule so macOS runners are only used
+    # for PRs / manual checks and never compete with Release builds.
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4

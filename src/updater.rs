@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1205,6 +1205,16 @@ pub fn apply_prepared_update_and_restart(prepared: &PreparedUpdate) -> Result<()
 }
 
 #[cfg(target_os = "windows")]
+const WINDOWS_UPDATER_CREATION_FLAGS: u32 = {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    // NOTE: Never combine CREATE_NO_WINDOW with DETACHED_PROCESS — on Windows the two flags
+    // are mutually exclusive and cause powershell.exe to silently exit with code 0 without
+    // executing the script!
+    CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+};
+
+#[cfg(target_os = "windows")]
 const WINDOWS_APPLY_SCRIPT: &str = r#"param(
     [Parameter(Mandatory=$true)][int]$OldPid,
     [Parameter(Mandatory=$true)][string]$PayloadDir,
@@ -1214,10 +1224,24 @@ const WINDOWS_APPLY_SCRIPT: &str = r#"param(
     [Parameter(Mandatory=$true)][string]$StagingRoot,
     [Parameter(Mandatory=$true)][string]$NewVersion,
     [Parameter(Mandatory=$true)][string]$SuccessMarker,
-    [Parameter(Mandatory=$true)][string]$ErrorMarker
+    [Parameter(Mandatory=$true)][string]$ErrorMarker,
+    [switch]$SkipRelaunch
 )
 
 $ErrorActionPreference = 'Stop'
+
+function Invoke-WithRetry {
+    param([scriptblock]$Action, [int]$Attempts = 20, [int]$DelayMs = 150)
+    for ($n = 1; $n -le $Attempts; $n++) {
+        try {
+            & $Action
+            return
+        } catch {
+            if ($n -eq $Attempts) { throw }
+            Start-Sleep -Milliseconds $DelayMs
+        }
+    }
+}
 
 # Wait up to 20s for the previous Kip process to exit and release file locks.
 for ($i = 0; $i -lt 130; $i++) {
@@ -1226,6 +1250,8 @@ for ($i = 0; $i -lt 130; $i++) {
     }
     Start-Sleep -Milliseconds 150
 }
+# Brief settle delay so Windows finishes tearing down mapped exe/DLL handles.
+Start-Sleep -Milliseconds 250
 
 $stagedExeName = [System.IO.Path]::GetFileName($StagedExe)
 $backups = @()
@@ -1243,12 +1269,12 @@ try {
             Remove-Item -LiteralPath $bakPath -Force -ErrorAction SilentlyContinue
         }
         if (Test-Path -LiteralPath $dstPath) {
-            Move-Item -LiteralPath $dstPath -Destination $bakPath -Force
+            Invoke-WithRetry { Move-Item -LiteralPath $dstPath -Destination $bakPath -Force }
             $backups += ,@($dstPath, $bakPath)
         } else {
             $created += $dstPath
         }
-        Copy-Item -LiteralPath $f.FullName -Destination $dstPath -Force
+        Invoke-WithRetry { Copy-Item -LiteralPath $f.FullName -Destination $dstPath -Force }
     }
     [System.IO.File]::WriteAllText($SuccessMarker, $NewVersion, [System.Text.Encoding]::UTF8)
     $succeeded = $true
@@ -1273,9 +1299,11 @@ try {
 }
 
 # Always relaunch Kip (either the updated version or the rolled-back previous version).
-$targetExe = Join-Path $TargetDir $ExeName
-if (Test-Path -LiteralPath $targetExe) {
-    Start-Process -FilePath $targetExe -WorkingDirectory $TargetDir
+if (-not $SkipRelaunch) {
+    $targetExe = Join-Path $TargetDir $ExeName
+    if (Test-Path -LiteralPath $targetExe) {
+        Start-Process -FilePath $targetExe -WorkingDirectory $TargetDir
+    }
 }
 
 if ($succeeded -and (Test-Path -LiteralPath $StagingRoot)) {
@@ -1296,48 +1324,82 @@ fn launch_windows_self_updater(
     success_marker: &Path,
     error_marker: &Path,
 ) -> Result<()> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-
     let script_path = KipConfig::updates_dir().join("apply-update.ps1");
     fs::write(&script_path, WINDOWS_APPLY_SCRIPT)
         .with_context(|| format!("写入更新脚本失败: {}", script_path.display()))?;
 
-    Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-WindowStyle",
-            "Hidden",
-            "-File",
-        ])
-        .arg(&script_path)
-        .arg("-OldPid")
-        .arg(old_pid.to_string())
-        .arg("-PayloadDir")
-        .arg(payload_dir)
-        .arg("-StagedExe")
-        .arg(staged_exe)
-        .arg("-TargetDir")
-        .arg(target_dir)
-        .arg("-ExeName")
-        .arg(exe_name)
-        .arg("-StagingRoot")
-        .arg(staging_root)
-        .arg("-NewVersion")
-        .arg(new_version)
-        .arg("-SuccessMarker")
-        .arg(success_marker)
-        .arg("-ErrorMarker")
-        .arg(error_marker)
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
-        .spawn()
-        .context("启动后台自更新脚本失败")?;
+    spawn_windows_apply_script(
+        &script_path,
+        old_pid,
+        payload_dir,
+        staged_exe,
+        target_dir,
+        exe_name,
+        staging_root,
+        new_version,
+        success_marker,
+        error_marker,
+        false,
+    )?;
 
     Ok(())
+}
+
+#[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
+fn spawn_windows_apply_script(
+    script_path: &Path,
+    old_pid: u32,
+    payload_dir: &Path,
+    staged_exe: &Path,
+    target_dir: &Path,
+    exe_name: &str,
+    staging_root: &Path,
+    new_version: &str,
+    success_marker: &Path,
+    error_marker: &Path,
+    skip_relaunch: bool,
+) -> Result<std::process::Child> {
+    use std::os::windows::process::CommandExt;
+
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-WindowStyle",
+        "Hidden",
+        "-File",
+    ])
+    .arg(script_path)
+    .arg("-OldPid")
+    .arg(old_pid.to_string())
+    .arg("-PayloadDir")
+    .arg(payload_dir)
+    .arg("-StagedExe")
+    .arg(staged_exe)
+    .arg("-TargetDir")
+    .arg(target_dir)
+    .arg("-ExeName")
+    .arg(exe_name)
+    .arg("-StagingRoot")
+    .arg(staging_root)
+    .arg("-NewVersion")
+    .arg(new_version)
+    .arg("-SuccessMarker")
+    .arg(success_marker)
+    .arg("-ErrorMarker")
+    .arg(error_marker);
+    if skip_relaunch {
+        cmd.arg("-SkipRelaunch");
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(WINDOWS_UPDATER_CREATION_FLAGS)
+        .spawn()
+        .context("启动后台自更新脚本失败")
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -1891,5 +1953,74 @@ a3c2f1b4e5d67890a3c2f1b4e5d67890a3c2f1b4e5d67890a3c2f1b4e5d67890  kip-linux-x86_
         assert!(validate_package_magic(&html_file, &PackageKind::WindowsExe).is_err());
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_self_updater_script_executes_replaces_files_and_writes_marker() {
+        let root = std::env::temp_dir().join(format!(
+            "kip-win-updater-e2e-{}-{}",
+            std::process::id(),
+            now_epoch_secs()
+        ));
+        let target_dir = root.join("install");
+        let staging_dir = root.join("staging-0.3.2");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::create_dir_all(&staging_dir).unwrap();
+
+        let target_exe = target_dir.join("kip.exe");
+        let target_dll = target_dir.join("DirectML.dll");
+        fs::write(&target_exe, b"OLD_EXE_BYTES").unwrap();
+        fs::write(&target_dll, b"OLD_DLL_BYTES").unwrap();
+
+        let staged_exe = staging_dir.join("kip.exe");
+        let staged_dll = staging_dir.join("DirectML.dll");
+        fs::write(&staged_exe, b"NEW_EXE_BYTES_0_3_2").unwrap();
+        fs::write(&staged_dll, b"NEW_DLL_BYTES_0_3_2").unwrap();
+
+        let script_path = root.join("apply-update.ps1");
+        fs::write(&script_path, WINDOWS_APPLY_SCRIPT).unwrap();
+        let success_marker = root.join("just-updated.txt");
+        let error_marker = root.join("update-error.txt");
+
+        // Use an unused high PID so the script proceeds immediately past the exit-wait loop.
+        let mut child = spawn_windows_apply_script(
+            &script_path,
+            999_999,
+            &staging_dir,
+            &staged_exe,
+            &target_dir,
+            "kip.exe",
+            &staging_dir,
+            "0.3.2",
+            &success_marker,
+            &error_marker,
+            true,
+        )
+        .expect("spawn_windows_apply_script should succeed");
+
+        let status = child.wait().expect("updater script should exit");
+        assert!(status.success(), "updater script failed: {status:?}");
+        assert!(
+            !error_marker.exists(),
+            "unexpected error marker: {:?}",
+            fs::read_to_string(&error_marker)
+        );
+        assert_eq!(fs::read(&target_exe).unwrap(), b"NEW_EXE_BYTES_0_3_2");
+        assert_eq!(fs::read(&target_dll).unwrap(), b"NEW_DLL_BYTES_0_3_2");
+        assert_eq!(
+            fs::read_to_string(&success_marker)
+                .unwrap()
+                .trim()
+                .trim_start_matches('\u{feff}'),
+            "0.3.2"
+        );
+        assert!(
+            !staging_dir.exists(),
+            "staging directory should be removed after successful update"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

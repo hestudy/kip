@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
+use ureq::ResponseExt;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 use crate::config::{ServiceKind, TranslationConfig, TranslationServiceConfig};
@@ -591,27 +592,78 @@ fn translate_google_free(input: &str, source: Language, target: Language) -> Res
 // 3. Microsoft Bing Free Translate (Domestic Direct + Cached Session Token)
 // ============================================================================
 
+const BING_BROWSER_UA: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0";
+const BING_PRIMARY_ORIGIN: &str = "https://www.bing.com";
+const BING_FALLBACK_ORIGIN: &str = "https://cn.bing.com";
+
 #[derive(Clone)]
 struct BingToken {
+    requested_origin: String,
+    origin: String,
     ig: String,
     iid: String,
     key: String,
     token: String,
+    cookie_header: String,
     fetched_at: Instant,
 }
 
 static BING_TOKEN_CACHE: OnceLock<Mutex<Option<BingToken>>> = OnceLock::new();
 
-fn fetch_bing_token() -> Result<BingToken> {
+fn collect_cookie_header<'a>(set_cookie_values: impl IntoIterator<Item = &'a str>) -> String {
+    let mut pairs: Vec<(&str, &str)> = Vec::new();
+    for raw in set_cookie_values {
+        let first = raw.split(';').next().unwrap_or("").trim();
+        let Some((name, value)) = first.split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if let Some(existing) = pairs.iter_mut().find(|(k, _)| *k == name) {
+            existing.1 = value;
+        } else {
+            pairs.push((name, value));
+        }
+    }
+    pairs
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn fetch_bing_token_from(origin: &str) -> Result<BingToken> {
     let agent = build_http_agent(12);
-    let html = agent
-        .get("https://www.bing.com/translator")
+    let page_url = format!("{origin}/translator");
+    let mut resp = agent
+        .get(&page_url)
+        .header("User-Agent", BING_BROWSER_UA)
         .header(
-            "User-Agent",
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0",
+            "Accept",
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         )
+        .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
         .call()
-        .context("获取必应翻译会话令牌失败")?
+        .context("获取必应翻译会话令牌失败")?;
+
+    let final_origin = {
+        let uri = resp.get_uri();
+        match (uri.scheme_str(), uri.authority()) {
+            (Some(scheme), Some(auth)) => format!("{scheme}://{auth}"),
+            _ => origin.to_string(),
+        }
+    };
+    let cookie_header = collect_cookie_header(
+        resp.headers()
+            .get_all("set-cookie")
+            .iter()
+            .filter_map(|v| v.to_str().ok()),
+    );
+    let html = resp
         .body_mut()
         .read_to_string()
         .context("读取必应页面失败")?;
@@ -642,10 +694,13 @@ fn fetch_bing_token() -> Result<BingToken> {
     let token = parts[1].trim().trim_matches('"').to_string();
 
     Ok(BingToken {
+        requested_origin: origin.to_string(),
+        origin: final_origin,
         ig,
         iid,
         key,
         token,
+        cookie_header,
         fetched_at: Instant::now(),
     })
 }
@@ -657,70 +712,94 @@ fn extract_between<'a>(haystack: &'a str, start_pat: &str, end_pat: &str) -> Opt
     Some(&rest[..e])
 }
 
-fn get_or_refresh_bing_token(force_refresh: bool) -> Result<BingToken> {
+fn get_or_refresh_bing_token(origin: &str, force_refresh: bool) -> Result<BingToken> {
     let lock = BING_TOKEN_CACHE.get_or_init(|| Mutex::new(None));
     if !force_refresh
         && let Ok(guard) = lock.lock()
         && let Some(tok) = guard.as_ref()
+        && tok.requested_origin == origin
         && tok.fetched_at.elapsed() < Duration::from_secs(12 * 60)
     {
         return Ok(tok.clone());
     }
-    let fresh = fetch_bing_token()?;
+    let fresh = fetch_bing_token_from(origin)?;
     if let Ok(mut guard) = lock.lock() {
         *guard = Some(fresh.clone());
     }
     Ok(fresh)
 }
 
+fn translate_bing_with_token(
+    tok: &BingToken,
+    input: &str,
+    source: Language,
+    target: Language,
+    start: Instant,
+) -> Result<ServiceOutput> {
+    let url = format!(
+        "{}/ttranslatev3?isVertical=1&&IG={}&IID={}.1",
+        tok.origin,
+        url_encode(&tok.ig),
+        url_encode(&tok.iid)
+    );
+    let form_body = format!(
+        "&fromLang={}&text={}&to={}&token={}&key={}",
+        url_encode(source.bing_code()),
+        url_encode(input),
+        url_encode(target.bing_code()),
+        url_encode(&tok.token),
+        url_encode(&tok.key),
+    );
+    let referer = format!("{}/translator", tok.origin);
+
+    let agent = build_http_agent(15);
+    let mut req = agent
+        .post(&url)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .header("User-Agent", BING_BROWSER_UA)
+        .header("Accept", "*/*")
+        .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+        .header("Origin", &tok.origin)
+        .header("Referer", &referer);
+    if !tok.cookie_header.is_empty() {
+        req = req.header("Cookie", &tok.cookie_header);
+    }
+
+    let mut resp = req.send(form_body.as_bytes()).context("请求必应翻译失败")?;
+    let text = resp.body_mut().read_to_string()?;
+    if let Ok(val) = serde_json::from_str::<Value>(&text)
+        && let Some(translated) = val
+            .pointer("/0/translations/0/text")
+            .and_then(|v| v.as_str())
+    {
+        return Ok(ServiceOutput {
+            body: translated.trim().to_string(),
+            latency_ms: start.elapsed().as_millis() as u64,
+            ..Default::default()
+        });
+    }
+    anyhow::bail!("必应翻译响应解析失败或触发限流")
+}
+
 fn translate_bing_free(input: &str, source: Language, target: Language) -> Result<ServiceOutput> {
     let start = Instant::now();
-    for attempt in 0..2 {
-        let tok = get_or_refresh_bing_token(attempt > 0)?;
-        let url = format!(
-            "https://www.bing.com/ttranslatev3?isVertical=1&&IG={}&IID={}.1",
-            url_encode(&tok.ig),
-            url_encode(&tok.iid)
-        );
-        let form_body = format!(
-            "&fromLang={}&text={}&to={}&token={}&key={}",
-            url_encode(source.bing_code()),
-            url_encode(input),
-            url_encode(target.bing_code()),
-            url_encode(&tok.token),
-            url_encode(&tok.key),
-        );
-
-        let agent = build_http_agent(15);
-        let mut resp = agent
-            .post(&url)
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .header(
-                "User-Agent",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0",
-            )
-            .header("Referer", "https://www.bing.com/translator")
-            .send(form_body.as_bytes())
-            .context("请求必应翻译失败")?;
-
-        let text = resp.body_mut().read_to_string()?;
-        if let Ok(val) = serde_json::from_str::<Value>(&text)
-            && let Some(translated) = val
-                .pointer("/0/translations/0/text")
-                .and_then(|v| v.as_str())
+    // 1) Try cached primary token, 2) refresh primary token on 401/stale session,
+    // 3) fall back to cn.bing.com if primary host rejects datacenter/regional IPs.
+    let attempts = [
+        (BING_PRIMARY_ORIGIN, false),
+        (BING_PRIMARY_ORIGIN, true),
+        (BING_FALLBACK_ORIGIN, true),
+    ];
+    let mut last_err = None;
+    for (origin, force_refresh) in attempts {
+        match get_or_refresh_bing_token(origin, force_refresh)
+            .and_then(|tok| translate_bing_with_token(&tok, input, source, target, start))
         {
-            return Ok(ServiceOutput {
-                body: translated.trim().to_string(),
-                latency_ms: start.elapsed().as_millis() as u64,
-                ..Default::default()
-            });
-        }
-        // Retry once with a fresh token if Bing rejected a stale session token
-        if attempt == 1 {
-            anyhow::bail!("必应翻译响应解析失败或触发限流");
+            Ok(out) => return Ok(out),
+            Err(err) => last_err = Some(err),
         }
     }
-    anyhow::bail!("必应翻译调用失败")
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("必应翻译调用失败")))
 }
 
 // ============================================================================
@@ -1062,6 +1141,18 @@ mod tests {
         assert!(seen.contains(&Language::Spanish));
         assert!(seen.contains(&Language::Russian));
         assert!(seen.contains(&Language::TraditionalChinese));
+    }
+
+    #[test]
+    fn collect_cookie_header_deduplicates_and_strips_attributes() {
+        let header = collect_cookie_header([
+            "MUID=old123; domain=.bing.com; path=/; Secure",
+            "_EDGE_S=F=1&SID=abc; path=/; HttpOnly",
+            "MUID=new456; path=/",
+            "malformed_no_equals",
+            "=empty_name; path=/",
+        ]);
+        assert_eq!(header, "MUID=new456; _EDGE_S=F=1&SID=abc");
     }
 
     #[test]
