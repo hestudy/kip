@@ -50,6 +50,23 @@ enum TestStatus {
     Err(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsEscapeOutcome {
+    CancelRecording,
+    IgnoreForIme,
+    CloseWindow,
+}
+
+fn resolve_settings_escape(is_recording: bool, ime_composing: bool) -> SettingsEscapeOutcome {
+    if is_recording {
+        SettingsEscapeOutcome::CancelRecording
+    } else if ime_composing {
+        SettingsEscapeOutcome::IgnoreForIme
+    } else {
+        SettingsEscapeOutcome::CloseWindow
+    }
+}
+
 struct PendingConflict {
     action: HotkeyAction,
     candidate: HotkeyBinding,
@@ -221,6 +238,7 @@ impl SettingsWindow {
             scroll_handle: ScrollHandle::new(),
         };
         this.load_selected_service_into_inputs(window, cx);
+        window.focus(&this.focus_handle, cx);
         if auto_check_now {
             this.trigger_update_check(cx);
         }
@@ -244,6 +262,7 @@ impl SettingsWindow {
         &mut self,
         tab: SettingsTab,
         trigger_update_check: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.tab != tab {
@@ -251,6 +270,7 @@ impl SettingsWindow {
             self.scroll_handle.set_offset(point(px(0.0), px(0.0)));
         }
         self.recording_action = None;
+        window.focus(&self.focus_handle, cx);
         if trigger_update_check {
             self.trigger_update_check(cx);
         } else {
@@ -398,10 +418,11 @@ impl SettingsWindow {
         self.persist_and_broadcast(cx);
     }
 
-    fn select_service(&mut self, idx: usize, window: &Window, cx: &mut Context<Self>) {
+    fn select_service(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
         if idx < self.config.translation.services.len() {
             self.selected_service_idx = idx;
             self.load_selected_service_into_inputs(window, cx);
+            window.focus(&self.focus_handle, cx);
             cx.notify();
         }
     }
@@ -435,7 +456,7 @@ impl SettingsWindow {
         self.persist_and_broadcast(cx);
     }
 
-    fn delete_service(&mut self, idx: usize, window: &Window, cx: &mut Context<Self>) {
+    fn delete_service(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
         if idx >= self.config.translation.services.len() {
             return;
         }
@@ -444,6 +465,7 @@ impl SettingsWindow {
             self.selected_service_idx = self.config.translation.services.len().saturating_sub(1);
         }
         self.load_selected_service_into_inputs(window, cx);
+        window.focus(&self.focus_handle, cx);
         self.persist_and_broadcast(cx);
     }
 
@@ -621,13 +643,43 @@ impl SettingsWindow {
         self.persist_and_broadcast(cx);
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn any_input_composing_ime(&self, cx: &Context<Self>) -> bool {
+        self.all_service_inputs()
+            .into_iter()
+            .any(|inp| inp.read(cx).is_composing_ime())
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let ks = &event.keystroke;
+        let key_lower = ks.key.to_lowercase();
+        let is_plain_escape = key_lower == "escape"
+            && !ks.modifiers.control
+            && !ks.modifiers.alt
+            && !ks.modifiers.shift
+            && !ks.modifiers.platform;
+
+        if is_plain_escape {
+            match resolve_settings_escape(
+                self.recording_action.is_some(),
+                self.any_input_composing_ime(cx),
+            ) {
+                SettingsEscapeOutcome::CancelRecording => {
+                    cx.stop_propagation();
+                    self.recording_action = None;
+                    cx.notify();
+                }
+                SettingsEscapeOutcome::IgnoreForIme => {}
+                SettingsEscapeOutcome::CloseWindow => {
+                    cx.stop_propagation();
+                    window.remove_window();
+                }
+            }
+            return;
+        }
+
         let Some(action) = self.recording_action else {
             return;
         };
-
-        let ks = &event.keystroke;
-        let key_lower = ks.key.to_lowercase();
 
         // Ignore lone modifier keys while the user is holding them down.
         if matches!(
@@ -638,17 +690,6 @@ impl SettingsWindow {
         }
 
         cx.stop_propagation();
-
-        // Escape cancels recording cleanly.
-        if key_lower == "escape"
-            && !ks.modifiers.control
-            && !ks.modifiers.alt
-            && !ks.modifiers.shift
-        {
-            self.recording_action = None;
-            cx.notify();
-            return;
-        }
 
         // Plain Backspace / Delete unbinds the shortcut.
         if (key_lower == "backspace" || key_lower == "delete")
@@ -776,12 +817,13 @@ impl SettingsWindow {
                 .cursor(CursorStyle::PointingHand)
                 .hover(|s| if active { s } else { s.bg(p.surface_hover) })
                 .active(|s| s.bg(p.surface_active))
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
                     if this.tab != target {
                         this.tab = target;
                         this.scroll_handle.set_offset(point(px(0.0), px(0.0)));
                     }
                     this.recording_action = None;
+                    window.focus(&this.focus_handle, cx);
                     cx.notify();
                 }))
                 .child(
@@ -4967,7 +5009,7 @@ impl Render for SettingsWindow {
                             .cursor(CursorStyle::PointingHand)
                             .hover(|s| s.bg(p.danger_soft).border_color(p.danger_border))
                             .active(|s| s.opacity(0.75))
-                            .tooltip(kip_tooltip("关闭设置窗口", mode))
+                            .tooltip(kip_tooltip("关闭设置窗口 (Esc)", mode))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(|_, window, _| {
                                 window.remove_window();
@@ -4996,5 +5038,38 @@ impl Render for SettingsWindow {
                             .child(content_panel),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SettingsEscapeOutcome, resolve_settings_escape};
+
+    #[test]
+    fn settings_escape_cancels_recording_before_anything_else() {
+        assert_eq!(
+            resolve_settings_escape(true, false),
+            SettingsEscapeOutcome::CancelRecording
+        );
+        assert_eq!(
+            resolve_settings_escape(true, true),
+            SettingsEscapeOutcome::CancelRecording
+        );
+    }
+
+    #[test]
+    fn settings_escape_ignores_during_ime_composition() {
+        assert_eq!(
+            resolve_settings_escape(false, true),
+            SettingsEscapeOutcome::IgnoreForIme
+        );
+    }
+
+    #[test]
+    fn settings_escape_closes_window_when_idle() {
+        assert_eq!(
+            resolve_settings_escape(false, false),
+            SettingsEscapeOutcome::CloseWindow
+        );
     }
 }

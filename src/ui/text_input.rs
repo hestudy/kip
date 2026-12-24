@@ -288,6 +288,10 @@ impl KipTextInput {
         &self.content
     }
 
+    pub fn is_composing_ime(&self) -> bool {
+        self.marked_range.is_some()
+    }
+
     pub fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
         self.theme_mode = mode;
         cx.notify();

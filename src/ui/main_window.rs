@@ -36,6 +36,7 @@ actions!(
         ToggleTheme,
         TogglePin,
         ClearInput,
+        DismissWindow,
         QuitApp,
     ]
 );
@@ -45,10 +46,27 @@ pub fn bind_main_keys(cx: &mut App) {
         KeyBinding::new("ctrl-,", OpenSettings, None),
         KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("ctrl-shift-t", ToggleTheme, None),
-        KeyBinding::new("escape", ClearInput, Some("KipMainWindow")),
+        KeyBinding::new("escape", DismissWindow, Some("KipMainWindow")),
         KeyBinding::new("ctrl-q", QuitApp, None),
         KeyBinding::new("cmd-q", QuitApp, None),
     ]);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MainEscapeOutcome {
+    IgnoreForIme,
+    CloseHistory,
+    CloseOrHideWindow,
+}
+
+fn resolve_main_escape(ime_composing: bool, show_history: bool) -> MainEscapeOutcome {
+    if ime_composing {
+        MainEscapeOutcome::IgnoreForIme
+    } else if show_history {
+        MainEscapeOutcome::CloseHistory
+    } else {
+        MainEscapeOutcome::CloseOrHideWindow
+    }
 }
 
 struct CapturePreview {
@@ -302,11 +320,11 @@ impl KipMainWindow {
                 let mut should_close = true;
                 let _ = self_weak.update(cx, |view, cx| {
                     view.save_current_window_bounds(window, cx);
+                    platform::stop_speaking();
                     if view.config.minimize_to_tray && view.main_hwnd != 0 {
                         platform::hide_window_immediately(view.main_hwnd);
                         should_close = false;
                     } else {
-                        platform::stop_speaking();
                         view.tray.shutdown();
                         cx.quit();
                     }
@@ -692,8 +710,9 @@ impl KipMainWindow {
         if let Some(existing) = self.settings_window {
             let alive = existing
                 .update(cx, |view, win, cx| {
-                    view.focus_tab(tab, check_updates_now, cx);
+                    view.focus_tab(tab, check_updates_now, win, cx);
                     win.activate_window();
+                    win.focus(&view.focus_handle(cx), cx);
                 })
                 .is_ok();
             if alive {
@@ -757,8 +776,9 @@ impl KipMainWindow {
                     cx.notify();
                 });
                 cx.update(|cx| {
-                    let _ = settings_handle.update(cx, |_, win, _| {
+                    let _ = settings_handle.update(cx, |view, win, cx| {
                         win.activate_window();
+                        win.focus(&view.focus_handle(cx), cx);
                     });
                 });
                 platform::apply_glass_chrome_to_all_own_windows(dark_for_settings);
@@ -804,8 +824,23 @@ impl KipMainWindow {
         cx.notify();
     }
 
+    fn dismiss_window(&mut self, _: &DismissWindow, window: &mut Window, cx: &mut Context<Self>) {
+        let ime_composing = self.input.read(cx).is_composing_ime();
+        match resolve_main_escape(ime_composing, self.show_history) {
+            MainEscapeOutcome::IgnoreForIme => {}
+            MainEscapeOutcome::CloseHistory => {
+                self.show_history = false;
+                cx.notify();
+            }
+            MainEscapeOutcome::CloseOrHideWindow => {
+                self.handle_close_button(window, cx);
+            }
+        }
+    }
+
     fn handle_close_button(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.save_current_window_bounds(window, cx);
+        platform::stop_speaking();
         if self.config.minimize_to_tray && self.main_hwnd != 0 {
             platform::hide_window_immediately(self.main_hwnd);
         } else {
@@ -1744,9 +1779,9 @@ impl KipMainWindow {
                             .active(|s| s.opacity(0.75))
                             .tooltip(kip_tooltip(
                                 if self.config.minimize_to_tray {
-                                    "最小化到托盘"
+                                    "最小化到托盘 (Esc)"
                                 } else {
-                                    "关闭窗口"
+                                    "关闭窗口 (Esc)"
                                 },
                                 mode,
                             ))
@@ -1964,7 +1999,7 @@ impl KipMainWindow {
                                             s.bg(p.danger_soft).border_color(p.danger_border)
                                         })
                                         .active(|s| s.opacity(0.75))
-                                        .tooltip(kip_tooltip("清空原文 (Esc)", p.mode))
+                                        .tooltip(kip_tooltip("清空原文", p.mode))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.clear_input(&ClearInput, window, cx);
                                         }))
@@ -3490,6 +3525,7 @@ impl Render for KipMainWindow {
             .on_action(cx.listener(Self::toggle_theme))
             .on_action(cx.listener(Self::toggle_pin))
             .on_action(cx.listener(Self::clear_input))
+            .on_action(cx.listener(Self::dismiss_window))
             .on_action(cx.listener(Self::quit_app))
             .flex()
             .flex_col()
@@ -3524,5 +3560,34 @@ impl Render for KipMainWindow {
                     ),
             )
             .child(footer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MainEscapeOutcome, resolve_main_escape};
+
+    #[test]
+    fn main_escape_ignores_during_ime_composition() {
+        assert_eq!(
+            resolve_main_escape(true, false),
+            MainEscapeOutcome::IgnoreForIme
+        );
+        assert_eq!(
+            resolve_main_escape(true, true),
+            MainEscapeOutcome::IgnoreForIme
+        );
+    }
+
+    #[test]
+    fn main_escape_closes_history_before_dismissing_window() {
+        assert_eq!(
+            resolve_main_escape(false, true),
+            MainEscapeOutcome::CloseHistory
+        );
+        assert_eq!(
+            resolve_main_escape(false, false),
+            MainEscapeOutcome::CloseOrHideWindow
+        );
     }
 }
